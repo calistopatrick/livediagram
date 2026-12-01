@@ -5,7 +5,7 @@ import {
   BaseEdge, EdgeLabelRenderer, getBezierPath, getStraightPath, getSmoothStepPath, addEdge, useNodesState, useEdgesState,
   useReactFlow, ConnectionMode, NodeResizer, reconnectEdge, SelectionMode,
 } from '@xyflow/react';
-import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap } from 'lucide-react';
+import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw } from 'lucide-react';
 import htm from 'htm';
 import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isPostgres, isRunnable } from './catalog.js';
 import { boardNodeTypes, createBoardNode, boardMiniColor, BoardTools, PenOverlay } from './board.js';
@@ -41,6 +41,7 @@ const nodeName = (n) => {
   const text = (n.data.text || '').split('\n')[0].slice(0, 30);
   return n.data.label || n.data.title || text || NODE_TYPE_NAMES[n.type] || '?';
 };
+const testedNodeId = (e) => (e?.data?.check?.testNode === 'source' ? e.source : e.target);
 const isMonitored = (edge) => !!edge?.data?.check?.enabled && (edge.data.check.type || 'none') !== 'none';
 
 // Nós anteriores (seguindo as setas ao contrário), do mais próximo ao mais distante
@@ -321,6 +322,13 @@ function evalCondition(data, getResult) {
   return { ok: any ? false : true, parts };
 }
 
+// O elemento aparece? (regra avaliada × "mostrar quando verdadeira/falsa")
+function condVisible(data, getResult) {
+  const { ok } = evalCondition(data, getResult);
+  if (ok === null) return null;
+  return data.showWhen === 'false' ? !ok : ok;
+}
+
 function ruleText(r, nodes) {
   const n = nodes.find((x) => x.id === r.node);
   const field = { code: 'código', status: 'status', response: 'resposta', label: 'resultado' }[r.field || 'code'];
@@ -340,23 +348,95 @@ function ConditionNode({ data, selected }) {
   const { runActive, runResultFor, allNodes } = useContext(StatusCtx);
   if (runActive) {
     // durante o Executar fluxo: só aparece se a regra for verdadeira
-    const { ok } = evalCondition(data, runResultFor);
-    return html`<div className=${'cond-node ' + (ok ? 'cond-show' : 'cond-hidden')}>
-      ${ok && html`<${ConditionContent} data=${data} />`}</div>`;
+    const show = condVisible(data, runResultFor);
+    return html`<div className=${'cond-node ' + (show ? 'cond-show' : 'cond-hidden')}>
+      ${show && html`<${ConditionContent} data=${data} />`}</div>`;
   }
   const rules = (data.rules || []).filter((r) => r.node);
   return html`
     <div className=${'cond-node cond-edit' + (selected ? ' selected' : '')}>
       <${NodeResizer} isVisible=${selected} keepAspectRatio=${data.content === 'image'} minWidth=${40} minHeight=${30} color="#7c3aed" />
       <div className="cond-badge" title="Fica oculto. Só aparece ao clicar em Executar fluxo, se a regra for verdadeira.">
-        <${GitBranch} size=${11} /> SE ${rules.length ? rules.map((r) => ruleText(r, allNodes)).join(data.join === 'or' ? ' OU ' : ' E ') : '(defina a regra)'}
+        <${GitBranch} size=${11} />
+        <span className="cb-short">SE <b className=${data.showWhen === 'false' ? 'when-false' : 'when-true'}>${data.showWhen === 'false' ? '✗ FALSO' : '✓ VERDADEIRO'}</b></span>
+        <span className="cb-full">SE ${rules.length ? rules.map((r) => ruleText(r, allNodes)).join(data.join === 'or' ? ' OU ' : ' E ') : '(defina a regra)'}
+        <b className=${data.showWhen === 'false' ? 'when-false' : 'when-true'}> → mostra se ${data.showWhen === 'false' ? 'FALSO' : 'VERDADEIRO'}</b></span>
       </div>
       <div className="cond-ghost"><${ConditionContent} data=${data} /></div>
-      <div className="cond-foot"><${Zap} size=${10} /> só aparece no Executar fluxo</div>
+      <div className="cond-foot"><${Zap} size=${10} /> só no Executar fluxo</div>
     </div>`;
 }
 
-const nodeTypes = { device: DeviceNode, condition: ConditionNode, ...boardNodeTypes };
+// ============================================================================
+// Comentário (estilo Miro): alfinete no quadro com conversa, responder e resolver
+// ============================================================================
+const initials = (name) => (name || '?').trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '?';
+const avatarColor = (name) => {
+  const colors = ['#6366f1', '#0ea5e9', '#14b8a6', '#f97316', '#ec4899', '#8b5cf6', '#22c55e', '#eab308'];
+  let h = 0; for (const c of name || '') h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return colors[h % colors.length];
+};
+const fmtWhen = (ts) => {
+  const d = new Date(ts), now = new Date();
+  const time = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === now.toDateString() ? `hoje ${time}` : `${d.toLocaleDateString('pt-BR')} ${time}`;
+};
+
+function CommentNode({ id, data, selected }) {
+  const { setNodes } = useReactFlow();
+  const [text, setText] = useState('');
+  const [author, setAuthor] = useState(() => { try { return localStorage.getItem('ld-author') || ''; } catch { return ''; } });
+  const listRef = useRef(null);
+  const msgs = data.messages || [];
+  const update = (patch) => setNodes((nds) => nds.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n)));
+  const remove = () => setNodes((nds) => nds.filter((n) => n.id !== id));
+  const send = () => {
+    const t = text.trim();
+    if (!t) return;
+    const a = author.trim() || 'Anônimo';
+    try { localStorage.setItem('ld-author', a); } catch { /* sem storage */ }
+    update({ messages: [...msgs, { author: a, text: t, at: Date.now() }], resolved: false });
+    setText('');
+  };
+  useEffect(() => { if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight; }, [msgs.length, selected]);
+  const first = msgs[0];
+  return html`
+    <div className=${'comment-node' + (data.resolved ? ' resolved' : '') + (selected ? ' open' : '')}>
+      <div className="comment-pin" style=${{ background: data.resolved ? '#94a3b8' : first ? avatarColor(first.author) : '#fbbf24' }}
+           title=${first ? `${first.author}: ${first.text}` : 'Novo comentário'}>
+        ${data.resolved ? html`<${Check} size=${16} color="white" />` : first ? initials(first.author) : html`<${MessageCircle} size=${15} color="white" />`}
+        ${msgs.length > 1 && html`<span className="comment-count">${msgs.length}</span>`}
+      </div>
+      ${selected && html`<div className="comment-thread nodrag nopan nowheel" onPointerDown=${(e) => e.stopPropagation()}>
+        <div className="ct-head">
+          <${MessageCircle} size=${14} /> <b>Comentário</b>${data.resolved && html`<span className="ct-resolved">resolvido</span>`}
+          ${msgs.length > 0 && html`<button type="button" className="ct-btn" title=${data.resolved ? 'Reabrir' : 'Marcar como resolvido'}
+              onClick=${() => update({ resolved: !data.resolved })}>${data.resolved ? html`<${RotateCcw} size=${14} />` : html`<${Check} size=${14} />`}</button>`}
+          <button type="button" className="ct-btn" title="Excluir comentário" onClick=${remove}><${Trash2} size=${14} /></button>
+        </div>
+        ${msgs.length > 0 && html`<div className="ct-list" ref=${listRef}>
+          ${msgs.map((m, i) => html`<div key=${i} className="ct-msg">
+            <span className="ct-avatar" style=${{ background: avatarColor(m.author) }}>${initials(m.author)}</span>
+            <div className="ct-body">
+              <div className="ct-meta"><b>${m.author}</b> <span>${fmtWhen(m.at)}</span>
+                <button type="button" className="ct-del" title="Apagar mensagem"
+                  onClick=${() => update({ messages: msgs.filter((_, j) => j !== i) })}><${X} size=${11} /></button></div>
+              <div className="ct-text">${m.text}</div>
+            </div>
+          </div>`)}
+        </div>`}
+        <div className="ct-new">
+          <input className="ct-author" placeholder="Seu nome" value=${author} onChange=${(e) => setAuthor(e.target.value)} />
+          <textarea rows="2" autoFocus=${!msgs.length} placeholder=${msgs.length ? 'Responder…  (Ctrl+Enter envia)' : 'Escreva um comentário…  (Ctrl+Enter envia)'}
+            value=${text} onChange=${(e) => setText(e.target.value)}
+            onKeyDown=${(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } }} />
+          <button type="button" className="btn primary" disabled=${!text.trim()} onClick=${send}>${msgs.length ? 'Responder' : 'Comentar'}</button>
+        </div>
+      </div>`}
+    </div>`;
+}
+
+const nodeTypes = { device: DeviceNode, condition: ConditionNode, comment: CommentNode, ...boardNodeTypes };
 const edgeTypes = { status: StatusEdge };
 
 // ============================================================================
@@ -847,6 +927,8 @@ function ConditionPanel({ node, nodes, getLastResult, onChange, onDelete, onDupl
     if (res.url) onChange({ src: res.url, content: 'image' }); else alert(res.error || 'Falha ao enviar a imagem');
   };
   const sim = evalCondition(d, getLastResult);
+  const simShow = condVisible(d, getLastResult);
+  const whenFalse = d.showWhen === 'false';
 
   return html`
     <div className="panel">
@@ -887,8 +969,17 @@ function ConditionPanel({ node, nodes, getLastResult, onChange, onDelete, onDupl
           <b>igual / diferente</b> aceitam lista (<code>200,201</code>) e faixa (<code>2xx</code>, <code>4xx</code>).
           <b>like</b> ignora maiúsculas e acentos: <code>sucesso</code> encontra "Sucesso" e "SUCESSO"; use <code>%</code> como curinga (<code>%enviad%</code>).
         </div>
-        <div className=${'cond-sim ' + (sim.ok === true ? 'yes' : sim.ok === false ? 'no' : '')}>
-          Com o último resultado: ${sim.ok === null ? 'ainda sem resultado (teste ou execute o nó)' : sim.ok ? 'APARECERIA ✓' : 'NÃO apareceria ✗'}
+        <div className="section-title">Mostrar quando a regra for</div>
+        <div className="when-pick">
+          <button type="button" className=${'when-btn' + (!whenFalse ? ' active yes' : '')} onClick=${() => set('showWhen')('true')}>✓ VERDADEIRA</button>
+          <button type="button" className=${'when-btn' + (whenFalse ? ' active no' : '')} onClick=${() => set('showWhen')('false')}>✗ FALSA</button>
+        </div>
+        <div className="hint">${whenFalse
+          ? html`Aparece quando a regra <b>não</b> for atendida. Ex.: regra <code>código igual 200</code> + FALSA = aparece quando o envio <b>falhar</b>.`
+          : html`Aparece quando a regra for atendida. Ex.: regra <code>código igual 200</code> + VERDADEIRA = aparece quando o envio <b>der certo</b>.`}</div>
+        <div className=${'cond-sim ' + (simShow === true ? 'yes' : simShow === false ? 'no' : '')}>
+          Com o último resultado: ${sim.ok === null ? 'ainda sem resultado (teste ou execute o nó)'
+            : html`regra ${sim.ok ? 'VERDADEIRA' : 'FALSA'} → ${simShow ? 'APARECERIA ✓' : 'NÃO apareceria ✗'}`}
           ${sim.parts.filter((x) => x.ok !== null).map((x, i) => html`<div key=${i} className="muted">${ruleText(x.rule, nodes)} → valor atual: ${String(x.actual).slice(0, 40) || '(vazio)'}</div>`)}
         </div>
 
@@ -956,7 +1047,9 @@ function CurlBox({ edge, nodes, edges }) {
 function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onClose }) {
   const source = nodes.find((n) => n.id === edge.source);
   const target = nodes.find((n) => n.id === edge.target);
-  const td = target?.data || {};
+  const testSource = edge.data?.check?.testNode === 'source';
+  const tested = testSource ? source : target;          // nó cujo IP/URL é testado
+  const td = tested?.data || {};
   const check = edge.data?.check || {};
   const type = check.type || 'none';
   const setCheck = (key) => (val) => onChange({ check: { ...check, [key]: val } });
@@ -1002,16 +1095,24 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
         ${type === 'http' && check.enabled && Number(check.interval || 10) < 30 && html`<div className="hint">
           O teste contínuo HTTP chama a API de verdade a cada ${check.interval || 10}s. Para só saber se ela está no ar, use <b>cURL – checagem leve</b>.</div>`}
 
+        ${['ping', 'tcp', 'curl', 'http'].includes(type) && html`<div className="tested-box">
+          <label>Nó testado
+            <${Select} value=${testSource ? 'source' : 'target'}
+              onChange=${(v) => onChange({ check: { ...check, testNode: v, url: '', host: '', port: '' } })}
+              options=${[['target', `Destino: ${nodeName(target)}`], ['source', `Origem: ${nodeName(source)}`]]} /></label>
+          <div className="hint">O teste testa o IP/URL de <b>${nodeName(tested)}</b> e parte <b>deste computador</b>
+            (onde o <code>python app.py</code> está rodando) — não do servidor de origem.</div>
+        </div>`}
         ${(type === 'ping' || type === 'tcp') && html`
-          <label>IP / Host de destino
-            <${Field} field=${{ placeholder: inferredHost ? `${inferredHost} (do nó destino)` : '10.0.0.5' }} value=${check.host} onChange=${setCheck('host')} /></label>`}
+          <label>IP / Host
+            <${Field} field=${{ placeholder: inferredHost ? `${inferredHost} (do nó testado)` : '10.0.0.5' }} value=${check.host} onChange=${setCheck('host')} /></label>`}
         ${type === 'tcp' && html`
           <label>Porta
-            <${Field} field=${{ type: 'number', placeholder: td.port ? `${td.port} (do nó destino)` : '5432' }} value=${check.port} onChange=${setCheck('port')} /></label>`}
+            <${Field} field=${{ type: 'number', placeholder: td.port ? `${td.port} (do nó testado)` : '5432' }} value=${check.port} onChange=${setCheck('port')} /></label>`}
         ${type === 'http' && html`
           <${React.Fragment}>
             <label>URL
-              <${Field} field=${{ placeholder: inferredUrl ? `${inferredUrl} (do nó destino)` : 'https://api.empresa.com/health' }} value=${check.url} onChange=${setCheck('url')} /></label>
+              <${Field} field=${{ placeholder: inferredUrl ? `${inferredUrl} (do nó testado)` : 'https://api.empresa.com/health' }} value=${check.url} onChange=${setCheck('url')} /></label>
             <div className="row">
               <label>Método<${Select} value=${check.method || ''} options=${methodOpts} onChange=${setCheck('method')} /></label>
               <label>Status esperado<${Field} field=${{ placeholder: '2xx,3xx' }} value=${check.expected} onChange=${setCheck('expected')} /></label>
@@ -1028,7 +1129,7 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
           <${React.Fragment}>
             <div className="hint">Confirma que a API está no ar e aceitando conexões <b>sem fazer a chamada real</b>: sem body, sem token, sem POST. Não gasta cota nem cria registros. Ideal para o teste contínuo.</div>
             <label>URL
-              <${Field} field=${{ placeholder: inferredUrl ? `${inferredUrl} (do nó destino)` : 'https://api.empresa.com' }} value=${check.url} onChange=${setCheck('url')} /></label>
+              <${Field} field=${{ placeholder: nodeUrlHint(td) ? `${nodeUrlHint(td)} (do nó testado)` : inferredHost ? `vazio = ping em ${inferredHost}${td.port ? ' / porta ' + td.port : ''}` : 'https://api.empresa.com' }} value=${check.url} onChange=${setCheck('url')} /></label>
             <label>Verificação
               <${Select} value=${check.lightMode || 'connect'} onChange=${setCheck('lightMode')} options=${[
                 ['connect', 'Só conexão (DNS + TCP + TLS) – nenhuma requisição HTTP'],
@@ -1251,8 +1352,8 @@ function Flow() {
     const out = {};
     const add = (id, s) => { if (s && rank[s] && (!out[id] || rank[s] > rank[out[id]])) out[id] = s; };
     for (const e of edges) {
-      if (runMap) add(e.target, runMap[e.id]?.state === 'done' ? runMap[e.id].result.status : null);
-      else add(e.target, isMonitored(e) && results[e.id] ? results[e.id].status : null);
+      if (runMap) add(testedNodeId(e), runMap[e.id]?.state === 'done' ? runMap[e.id].result.status : null);
+      else add(testedNodeId(e), isMonitored(e) && results[e.id] ? results[e.id].status : null);
     }
     if (nodeRun) Object.values(nodeRun).forEach((st) => st.state === 'done' && add(st.id, st.result.status));
     else Object.entries(nodeResults).forEach(([id, r]) => add(id, r?.status));
@@ -1262,7 +1363,7 @@ function Flow() {
   // resultado de um nó para as Condições (SE): a ação do próprio nó ou a última conexão que chega nele
   const resultFor = (id, edgeRes, ownRes) => {
     if (ownRes) return ownRes;
-    const ins = edges.filter((e) => e.target === id).map((e) => edgeRes(e.id)).filter(Boolean);
+    const ins = edges.filter((e) => testedNodeId(e) === id).map((e) => edgeRes(e.id)).filter(Boolean);
     return ins.find((r) => r.code != null) || ins[ins.length - 1] || null;
   };
   const runResultFor = useCallback((id) => {
@@ -1322,11 +1423,11 @@ function Flow() {
       const get = (id) => {
         const own = byKey[`node:${id}`]?.result;
         if (own) return own;
-        const ins = edges.filter((e) => e.target === id).map((e) => byKey[`edge:${e.id}`]?.result).filter(Boolean);
+        const ins = edges.filter((e) => testedNodeId(e) === id).map((e) => byKey[`edge:${e.id}`]?.result).filter(Boolean);
         return ins.find((x) => x.code != null) || ins[ins.length - 1] || null;
       };
       const conds = nodes.filter((n) => n.type === 'condition');
-      const shown = conds.filter((n) => evalCondition(n.data, get).ok === true).length;
+      const shown = conds.filter((n) => condVisible(n.data, get) === true).length;
       return { ...r, phase: 'done', finishedAt: Date.now(), cancelled: cancelRun.current, conditions: { total: conds.length, shown } };
     });
   };
@@ -1375,6 +1476,79 @@ function Flow() {
     setSelected({ type: 'node', id: node.id });
   }, []);
 
+  // ---------- desfazer / refazer (Ctrl+Z / Ctrl+Y), igual ao Miro ----------
+  const history = useRef({ past: [], future: [], last: null, skip: false });
+  const [, setHistVer] = useState(0);
+  const latest = useRef({ nodes, edges });
+  latest.current = { nodes, edges };
+  const snapshot = (nds, eds) => JSON.stringify({
+    n: nds.filter((x) => !(x.type === 'comment' && !(x.data.messages || []).length))      // comentário ainda vazio não conta
+      .map(({ selected: _s, dragging: _d, measured: _m, resizing: _r, ...rest }) => rest),
+    e: eds.map(({ selected: _s, ...rest }) => rest),
+  });
+  const commitHistory = () => {
+    const h = history.current;
+    const cur = snapshot(latest.current.nodes, latest.current.edges);
+    if (h.last === null) { h.last = cur; return false; }
+    if (cur === h.last) return false;
+    h.past.push(h.last);
+    if (h.past.length > 100) h.past.shift();
+    h.future = [];
+    h.last = cur;
+    setHistVer((v) => v + 1);
+    return true;
+  };
+  useEffect(() => {
+    if (!loaded) return;
+    const h = history.current;
+    if (h.skip) { h.skip = false; h.last = snapshot(nodes, edges); return; }
+    if (nodes.some((n) => n.dragging || n.resizing)) return;     // grava só quando soltar
+    const t = setTimeout(commitHistory, 300);
+    return () => clearTimeout(t);
+  }, [nodes, edges, loaded]);
+  const restore = (str) => {
+    const { n, e } = JSON.parse(str);
+    history.current.skip = true;
+    setNodes(n); setEdges(e);
+    setSelected(null);
+    setHistVer((v) => v + 1);
+  };
+  const undo = () => {
+    const h = history.current;
+    commitHistory();                         // guarda a última alteração ainda pendente
+    if (!h.past.length) return;
+    h.future.push(h.last);
+    h.last = h.past.pop();
+    restore(h.last);
+  };
+  const redo = () => {
+    const h = history.current;
+    if (!h.future.length) return;
+    h.past.push(h.last);
+    h.last = h.future.pop();
+    restore(h.last);
+  };
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;   // texto tem o próprio Ctrl+Z
+      const k = e.key.toLowerCase();
+      if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+      else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  // comentário vazio some ao clicar fora dele
+  useEffect(() => {
+    if (nodes.some((n) => n.type === 'comment' && !n.selected && !(n.data.messages || []).length)) {
+      setNodes((nds) => nds.filter((n) => !(n.type === 'comment' && !n.selected && !(n.data.messages || []).length)));
+    }
+  }, [nodes]);
+  const [showComments, setShowComments] = useState(true);
+  const openComments = nodes.filter((n) => n.type === 'comment' && !n.data.resolved && (n.data.messages || []).length).length;
+
   // ---------- quadro branco: frames, sticky, texto, formas, caneta, imagens ----------
   const [tool, setTool] = useState('select');
   const [pen, setPen] = useState({ color: '#0f172a', width: 4 });
@@ -1413,6 +1587,12 @@ function Flow() {
     if (tool === 'select' || tool === 'pen') return;
     const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
     if (tool === 'image') { pickImage(pos); setTool('select'); return; }
+    if (tool === 'comment') {
+      setShowComments(true);
+      addBoardNode({ id: uid('m'), type: 'comment', position: { x: pos.x, y: pos.y - 32 }, zIndex: 1000, data: { messages: [], resolved: false } });
+      setTool('select');
+      return;
+    }
     const node = createBoardNode(tool, pos);
     if (node) addBoardNode(node);
     setTool('select');
@@ -1431,7 +1611,7 @@ function Flow() {
 
   // atalhos de teclado (iguais ao Miro)
   useEffect(() => {
-    const keys = { v: 'select', f: 'frame', n: 'sticky', t: 'text', s: 'shape:rect', p: 'pen' };
+    const keys = { v: 'select', f: 'frame', n: 'sticky', t: 'text', s: 'shape:rect', p: 'pen', c: 'comment' };
     const onKey = (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('input, textarea, select, [contenteditable]')) return;
       const k = e.key.toLowerCase();
@@ -1570,8 +1750,9 @@ function Flow() {
     <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes }}>
       <div className="layout">
         <${Sidebar} onAdd=${addAtCenter} />
-        <main className=${'canvas tool-' + tool.split(':')[0]} ref=${wrapper}>
-          <${BoardTools} tool=${tool} setTool=${setTool} pen=${pen} setPen=${setPen} onImage=${() => pickImage()} />
+        <main className=${'canvas tool-' + tool.split(':')[0] + (showComments ? '' : ' hide-comments')} ref=${wrapper}>
+          <${BoardTools} tool=${tool} setTool=${setTool} pen=${pen} setPen=${setPen} onImage=${() => pickImage()}
+            onUndo=${undo} onRedo=${redo} canUndo=${history.current.past.length > 0 || (loaded && history.current.last !== null && snapshot(nodes, edges) !== history.current.last)} canRedo=${history.current.future.length > 0} />
           ${tool === 'pen' && html`<${PenOverlay} pen=${pen} screenToFlowPosition=${screenToFlowPosition}
               onStroke=${(n) => setNodes((nds) => nds.concat(n))} />`}
           <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" ref=${imageInput} style=${{ display: 'none' }}
@@ -1601,7 +1782,7 @@ function Flow() {
           >
             <${Background} gap=${20} size=${1.2} color="#cbd5e1" />
             <${Controls} position="bottom-left" />
-            <${MiniMap} pannable zoomable nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : n.type === 'condition' ? '#c4b5fd' : boardMiniColor(n))} position="bottom-right" />
+            <${MiniMap} pannable zoomable nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : n.type === 'condition' ? '#c4b5fd' : n.type === 'comment' ? '#fbbf24' : boardMiniColor(n))} position="bottom-right" />
             <${Panel} position="top-left" className="toolbar">
               <span className=${'ws ' + (wsOnline ? 'on' : 'off')} title="Conexão com o servidor Python"></span>
               <span className="pill green">${counts.online} online</span>
@@ -1611,6 +1792,10 @@ function Flow() {
               <div className="sep"></div>
               <button className="btn run" onClick=${runFlow} disabled=${!!run} title="Executa todas as conexões do fluxo, na ordem das setas">
                 <${Play} size=${14} fill="currentColor" /> Executar fluxo</button>
+              <div className="sep"></div>
+              <button className=${'btn' + (showComments ? '' : ' off')} onClick=${() => setShowComments(!showComments)}
+                title=${showComments ? 'Ocultar comentários' : 'Mostrar comentários'}>
+                <${MessageCircle} size=${14} /> ${openComments > 0 ? openComments : ''} ${showComments ? '' : '(ocultos)'}</button>
               <div className="sep"></div>
               <button className="btn" onClick=${exportJson}><${Download} size=${14} /> Exportar</button>
               <button className="btn" onClick=${() => fileInput.current.click()}><${Upload} size=${14} /> Importar</button>
@@ -1622,7 +1807,7 @@ function Flow() {
                 onStop=${() => { cancelRun.current = true; }} onSelect=${(st) => setSelected({ type: st.kind, id: st.id })} />
             <//>`}
             ${tool !== 'select' && html`<${Panel} position="bottom-center" className="tool-hint">
-              ${tool === 'pen' ? 'Desenhe na tela · Esc para sair da caneta' : tool === 'image' ? 'Escolha a imagem' : 'Clique na tela para inserir · Esc cancela'}
+              ${tool === 'pen' ? 'Desenhe na tela · Esc para sair da caneta' : tool === 'image' ? 'Escolha a imagem' : tool === 'comment' ? 'Clique onde quer comentar · Esc cancela' : 'Clique na tela para inserir · Esc cancela'}
             <//>`}
             ${loaded && nodes.length === 0 && html`
               <${Panel} position="top-center" className="empty">

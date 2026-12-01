@@ -355,6 +355,14 @@ async def run_check(cfg: dict) -> dict:
         return await check_http(cfg.get("url", ""), cfg.get("method", "GET"), timeout,
                                 cfg.get("expected", ""), bool(cfg.get("verify_ssl", True)),
                                 cfg.get("request"))
+    if kind == "curl" and not (cfg.get("url") or "").strip() and cfg.get("host"):
+        # nó sem URL (ex.: servidor só com IP) → testa a porta, se houver, ou faz ping
+        if cfg.get("port"):
+            res = await check_tcp(cfg["host"], cfg["port"], timeout)
+        else:
+            res = await check_ping(cfg["host"], timeout)
+        res["detail"] = "Nó sem URL: " + ("porta TCP testada. " if cfg.get("port") else "usado ping. ") + res["detail"]
+        return res
     if kind == "curl":
         return await check_light(cfg.get("url", ""), cfg.get("lightMode") or "connect",
                                  float(cfg.get("timeout") or 5), bool(cfg.get("verify_ssl", True)))

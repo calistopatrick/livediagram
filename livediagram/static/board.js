@@ -4,8 +4,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Handle, Position, NodeResizer, NodeToolbar, useReactFlow } from '@xyflow/react';
 import {
   MousePointer2, Frame, StickyNote, Type, Shapes, Pencil, Image as ImageIcon,
-  Trash2, Copy, Bold, AlignLeft, AlignCenter, AlignRight,
-} from 'lucide-react';
+  Trash2, Copy, Bold, AlignLeft, AlignCenter, AlignRight, MessageCircle, Undo2, Redo2 } from 'lucide-react';
 import htm from 'htm';
 
 const html = htm.bind(React.createElement);
@@ -292,14 +291,14 @@ export function boardMiniColor(n) {
 // ---------------------------------------------------------------------------
 // Barra de ferramentas vertical (lado esquerdo do canvas)
 // ---------------------------------------------------------------------------
-export function BoardTools({ tool, setTool, pen, setPen, onImage }) {
+export function BoardTools({ tool, setTool, pen, setPen, onImage, onUndo, onRedo, canUndo, canRedo }) {
   const [menu, setMenu] = useState(null); // 'shape' | 'pen' | null
   const isShape = tool.startsWith('shape');
   const Btn = ({ id, icon, title, onClick, active }) => html`
     <button className=${'bt-btn' + (active ?? tool === id ? ' active' : '')} title=${title}
             onClick=${onClick || (() => { setTool(id); setMenu(null); })}>${icon}</button>`;
-  return html`
-    <div className="board-tools nodrag nopan">
+ return html`<div className="bt-column nodrag nopan">
+    <div className="board-tools">
       <${Btn} id="select" title="Selecionar (V)" icon=${html`<${MousePointer2} size=${18} />`} />
       <span className="bt-sep"></span>
       <${Btn} id="frame" title="Frame (F)" icon=${html`<${Frame} size=${18} />`} />
@@ -330,7 +329,14 @@ export function BoardTools({ tool, setTool, pen, setPen, onImage }) {
       </div>
       <${Btn} id="image" title="Imagem (I) — também aceita colar (Ctrl+V) ou arrastar arquivo" icon=${html`<${ImageIcon} size=${18} />`}
         onClick=${() => { setMenu(null); onImage(); }} active=${false} />
-    </div>`;
+      <span className="bt-sep"></span>
+      <${Btn} id="comment" title="Comentário (C) — clique na tela onde quer comentar" icon=${html`<${MessageCircle} size=${18} />`} />
+    </div>
+    <div className="board-tools">
+      <button className="bt-btn" title="Desfazer (Ctrl+Z)" disabled=${!canUndo} onClick=${onUndo}><${Undo2} size=${18} /></button>
+      <button className="bt-btn" title="Refazer (Ctrl+Y ou Ctrl+Shift+Z)" disabled=${!canRedo} onClick=${onRedo}><${Redo2} size=${18} /></button>
+    </div>
+  </div>`;
 }
 
 // ---------------------------------------------------------------------------

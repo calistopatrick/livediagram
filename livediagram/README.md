@@ -98,8 +98,21 @@ e configure a regra: *nó*, *campo* (código HTTP, status, resposta, resultado),
 | maior, maior ou igual, menor, menor ou igual | `400` |
 | like / not like | ignora maiúsculas e acentos; `%` e `_` são curingas (`%enviad%`) |
 
-Várias regras podem ser combinadas com **E** ou **OU**. O elemento fica tracejado no modo de edição e
+Várias regras podem ser combinadas com **E** ou **OU**. Em *Mostrar quando a regra for* escolha
+**VERDADEIRA** (ex.: `código igual 200` → ícone de sucesso) ou **FALSA** (mesma regra → ícone de falha). O elemento fica tracejado no modo de edição e
 **só aparece de verdade durante o Executar fluxo, se a regra for verdadeira**.
+
+## Nó testado e de onde parte o teste
+
+Em cada conexão, *Nó testado* escolhe se o teste usa o IP/URL do **destino** (padrão) ou da **origem** da ligação.
+Todos os testes partem do computador onde o `python app.py` está rodando — não do servidor de origem.
+Na checagem leve (cURL), um nó sem URL é testado por ping (ou pela porta TCP, se houver).
+
+## Desfazer, refazer e comentários
+
+- `Ctrl+Z` desfaz e `Ctrl+Y` (ou `Ctrl+Shift+Z`) refaz — também pelos botões abaixo da barra de ferramentas.
+- Comentário: botão de balão na barra de ferramentas (ou tecla `C`) e clique onde quer comentar. Dá para responder,
+  marcar como resolvido e ocultar todos pelo botão de balão no topo. Os comentários ficam salvos no `diagram.json`.
 
 ## Seleção
 

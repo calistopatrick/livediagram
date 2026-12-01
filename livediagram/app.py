@@ -191,7 +191,10 @@ def build_check_config(edge: dict, nodes_by_id: dict[str, dict], force: bool = F
     if check.get("type") == "run":
         return check
 
-    target = (nodes_by_id.get(edge.get("target")) or {}).get("data") or {}
+    # "Nó testado": destino (padrão) ou origem da ligação
+    tested_id = edge.get("source") if check.get("testNode") == "source" else edge.get("target")
+    check["_tested"] = tested_id
+    target = (nodes_by_id.get(tested_id) or {}).get("data") or {}
     host = check.get("host") or target.get("ip") or target.get("host") or target.get("hostname") or ""
     port = check.get("port") or target.get("port") or ""
     url = clean_url(check.get("url"))
@@ -200,7 +203,7 @@ def build_check_config(edge: dict, nodes_by_id: dict[str, dict], force: bool = F
         url = health
     if not url and "://" in clean_url(target.get("url")):
         url = clean_url(target["url"]).rstrip("/") + health
-    if not url and host and check.get("type") in ("http", "curl"):
+    if not url and host and check.get("type") == "http":
         url = f"http://{host}" + (f":{port}" if port else "") + health
 
     node_req = target.get("request") or {}
@@ -388,7 +391,7 @@ async def run_http_like(cfg: dict, ctx: Ctx) -> dict:
                 state.node_vars[src]["at"] = 0
 
     # extrai variáveis da resposta (ex.: token do login) e guarda no nó de destino
-    target = ctx.nodes.get(cfg.get("_target"))
+    target = ctx.nodes.get(cfg.get("_tested") or cfg.get("_target"))
     if "_body" in result and target is not None and (result.get("code") or 999) < 400:
         d = ndata(target)
         extracted = extract_from_http(result["_body"], result.get("_headers") or {},
