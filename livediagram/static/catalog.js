@@ -4,7 +4,7 @@
 import {
   Server, Monitor, Cpu, Container, Ship, Router, ShieldCheck, Split, Cloud,
   Webhook, Boxes, Globe, ArrowRightLeft, Zap, Database, Waves, Layers, Warehouse,
-  HardDrive, Workflow, Code, User, Smartphone, Terminal,
+  HardDrive, Workflow, Code, User, Smartphone, Terminal, GitBranch,
 } from 'lucide-react';
 
 const ENV = { key: 'env', label: 'Ambiente', type: 'select', options: ['', 'Produção', 'Homologação', 'Desenvolvimento', 'Teste'] };
@@ -163,6 +163,14 @@ export const KINDS = {
     subtitle: (d) => d.language || '',
   },
 
+  // ---------------- Lógica ----------------
+  // Condição (SE): elemento que só aparece no "Executar fluxo" quando a regra é verdadeira.
+  // É um nó especial (type 'condition'), configurado no painel próprio.
+  condition: {
+    name: 'Condição (SE)', icon: GitBranch, color: '#7c3aed', fields: [],
+    subtitle: () => 'só aparece no Executar fluxo',
+  },
+
   // ---------------- Pessoas ----------------
   user: {
     name: 'Usuário', icon: User, color: '#0f766e',
@@ -208,6 +216,7 @@ export const SIDEBAR = [
   { title: 'Linguagens', items: ['Python', 'Java', 'Node.js', 'TypeScript', 'Go', 'C#', 'Scala', 'SQL', 'Rust']
       .map((lang) => ({ kind: 'language', label: lang, defaults: { language: lang } }))
       .concat([{ kind: 'script' }]) },
+  { title: 'Lógica', items: [{ kind: 'condition' }] },
   { title: 'Pessoas & Clientes', items: [{ kind: 'user' }, { kind: 'mobile' }] },
 ];
 

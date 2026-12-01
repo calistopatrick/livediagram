@@ -3,9 +3,9 @@ import { createRoot } from 'react-dom/client';
 import {
   ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Panel, Handle, Position,
   BaseEdge, EdgeLabelRenderer, getBezierPath, getStraightPath, getSmoothStepPath, addEdge, useNodesState, useEdgesState,
-  useReactFlow, ConnectionMode, NodeResizer, reconnectEdge,
+  useReactFlow, ConnectionMode, NodeResizer, reconnectEdge, SelectionMode,
 } from '@xyflow/react';
-import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw } from 'lucide-react';
+import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap } from 'lucide-react';
 import htm from 'htm';
 import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isPostgres, isRunnable } from './catalog.js';
 import { boardNodeTypes, createBoardNode, boardMiniColor, BoardTools, PenOverlay } from './board.js';
@@ -53,6 +53,14 @@ function upstreamNodes(nodeId, nodes, edges, includeSelf = false) {
   }
   return order.map((id) => nodes.find((n) => n.id === id)).filter((n) => n?.type === 'device');
 }
+// URL padrão de um nó de API (mesma regra do servidor): Endpoint de health completo ou URL + health
+const cleanUrl = (v) => { const t = (v || '').trim(); return /\s|^curl/i.test(t) ? (t.match(/https?:\/\/[^\s'"]+/) || [t])[0] : t; };
+function nodeUrlHint(d = {}) {
+  const base = cleanUrl(d.url), health = cleanUrl(d.healthPath);
+  if (health.includes('://')) return health;
+  if (base.includes('://')) return base.replace(/\/$/, '') + health;
+  return '';
+}
 // API de login/autenticação (pelo nome ou URL) → fornece {{token}} automaticamente
 const AUTH_RE = /auth|login|logon|token|oauth|sign-?in|sso|autentic|sess/i;
 const looksLikeAuth = (d = {}) => AUTH_RE.test(`${d.label || ''} ${d.url || ''}`);
@@ -71,7 +79,8 @@ function producedVars(node) {
 // Nó (ícone no diagrama)
 // ============================================================================
 function DeviceNode({ id, data, selected }) {
-  const { nodeStatus } = useContext(StatusCtx);
+  const { nodeStatus, nodeRun } = useContext(StatusCtx);
+  const step = nodeRun?.[id];
   const def = KINDS[data.kind] || KINDS.server;
   const color = colorFor(data.kind, data);
   const status = nodeStatus[id];
@@ -89,6 +98,10 @@ function DeviceNode({ id, data, selected }) {
         <div className="node-sub">${subtitle || def.name}</div>
       </div>
       ${status && html`<span className="node-dot" title=${STATUS_TEXT[status]} style=${{ background: STATUS_COLORS[status] }}></span>`}
+      ${step && html`<span className=${'node-step-badge' + (step.state === 'running' ? ' running' : '')}
+          title=${step.result?.label || 'Na fila'}
+          style=${{ background: STATUS_COLORS[step.state === 'done' ? step.result.status : step.state === 'running' ? 'running' : 'pending'] }}>
+          ${step.index + 1}</span>`}
     </div>`;
 }
 
@@ -241,7 +254,109 @@ function StatusEdge({ id, sourceX, sourceY, targetX, targetY, sourcePosition, ta
     <//>`;
 }
 
-const nodeTypes = { device: DeviceNode, ...boardNodeTypes };
+// ============================================================================
+// Condição (SE): texto/imagem que só aparece no "Executar fluxo" se a regra for verdadeira
+// ============================================================================
+const COND_FIELDS = [
+  ['code', 'Código HTTP (200, 401…)'],
+  ['status', 'Status (ok / atenção / falha)'],
+  ['response', 'Resposta do servidor (texto)'],
+  ['label', 'Resultado exibido na linha'],
+];
+const COND_OPS = [
+  ['eq', 'igual a'], ['ne', 'diferente de'],
+  ['gt', 'maior que'], ['gte', 'maior ou igual a'], ['lt', 'menor que'], ['lte', 'menor ou igual a'],
+  ['like', 'like (contém)'], ['notlike', 'not like (não contém)'],
+];
+const OP_SYMBOL = { eq: '=', ne: '≠', gt: '>', gte: '≥', lt: '<', lte: '≤', like: 'like', notlike: 'not like' };
+const STATUS_WORD = { online: 'ok', warning: 'atenção', offline: 'falha', error: 'falha' };
+// sem acento e minúsculo: "Atenção" → "atencao"
+const norm = (v) => String(v ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
+
+function fieldValue(result, field) {
+  if (!result) return undefined;
+  if (field === 'code') return result.code ?? '';
+  if (field === 'status') return STATUS_WORD[result.status] || result.status || '';
+  if (field === 'response') return result.response ?? result.stdout ?? '';
+  return result.label || '';
+}
+
+// "200"  "200,201"  "2xx"  → compara; like aceita % e _ (SQL) ou só um trecho
+function compare(actual, op, expected) {
+  const a = norm(actual), e = norm(expected);
+  const isNum = (x) => x !== '' && !isNaN(Number(x));
+  if (op === 'like' || op === 'notlike') {
+    let hit;
+    if (/[%_]/.test(e)) {
+      const re = new RegExp('^' + e.split('').map((c) => (c === '%' ? '.*' : c === '_' ? '.' : c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('') + '$', 's');
+      hit = re.test(a);
+    } else hit = a.includes(e);
+    return op === 'like' ? hit : !hit;
+  }
+  if (op === 'eq' || op === 'ne') {
+    const opts = e.split(',').map((x) => x.trim()).filter(Boolean);
+    const hit = opts.some((x) => (/^\dxx$/.test(x) ? a.length === 3 && a[0] === x[0]
+      : isNum(a) && isNum(x) ? Number(a) === Number(x) : a === x));
+    return op === 'eq' ? hit : !hit;
+  }
+  if (!isNum(a) || !isNum(e)) return false;
+  const x = Number(a), y = Number(e);
+  return op === 'gt' ? x > y : op === 'gte' ? x >= y : op === 'lt' ? x < y : x <= y;
+}
+
+// null = ainda sem resultado (nó não executou) · true/false = regra avaliada
+function evalCondition(data, getResult) {
+  const rules = (data.rules || []).filter((r) => r.node);
+  if (!rules.length) return { ok: null, parts: [] };
+  const parts = rules.map((r) => {
+    const res = getResult(r.node);
+    if (!res) return { rule: r, ok: null };
+    const actual = fieldValue(res, r.field || 'code');
+    return { rule: r, actual, ok: compare(actual, r.op || 'eq', r.value ?? '') };
+  });
+  const any = data.join === 'or';
+  if (any && parts.some((x) => x.ok === true)) return { ok: true, parts };
+  if (!any && parts.some((x) => x.ok === false)) return { ok: false, parts };
+  if (parts.some((x) => x.ok === null)) return { ok: null, parts };
+  return { ok: any ? false : true, parts };
+}
+
+function ruleText(r, nodes) {
+  const n = nodes.find((x) => x.id === r.node);
+  const field = { code: 'código', status: 'status', response: 'resposta', label: 'resultado' }[r.field || 'code'];
+  return `${n ? nodeName(n) : '?'} · ${field} ${OP_SYMBOL[r.op || 'eq']} ${r.value ?? ''}`;
+}
+
+function ConditionContent({ data }) {
+  if (data.content === 'image') {
+    return data.src ? html`<img src=${data.src} draggable="false" alt="" />`
+      : html`<div className="cond-empty"><${ImagePlus} size=${22} /> escolha a imagem</div>`;
+  }
+  return html`<div className="cond-text" style=${{ color: data.textColor || '#0f172a', background: data.bg || 'transparent', fontSize: Number(data.fontSize) || 18 }}>
+    ${data.text || 'Mensagem'}</div>`;
+}
+
+function ConditionNode({ data, selected }) {
+  const { runActive, runResultFor, allNodes } = useContext(StatusCtx);
+  if (runActive) {
+    // durante o Executar fluxo: só aparece se a regra for verdadeira
+    const { ok } = evalCondition(data, runResultFor);
+    return html`<div className=${'cond-node ' + (ok ? 'cond-show' : 'cond-hidden')}>
+      ${ok && html`<${ConditionContent} data=${data} />`}</div>`;
+  }
+  const rules = (data.rules || []).filter((r) => r.node);
+  return html`
+    <div className=${'cond-node cond-edit' + (selected ? ' selected' : '')}>
+      <${NodeResizer} isVisible=${selected} keepAspectRatio=${data.content === 'image'} minWidth=${40} minHeight=${30} color="#7c3aed" />
+      <div className="cond-badge" title="Fica oculto. Só aparece ao clicar em Executar fluxo, se a regra for verdadeira.">
+        <${GitBranch} size=${11} /> SE ${rules.length ? rules.map((r) => ruleText(r, allNodes)).join(data.join === 'or' ? ' OU ' : ' E ') : '(defina a regra)'}
+      </div>
+      <div className="cond-ghost"><${ConditionContent} data=${data} /></div>
+      <div className="cond-foot"><${Zap} size=${10} /> só aparece no Executar fluxo</div>
+    </div>`;
+}
+
+const nodeTypes = { device: DeviceNode, condition: ConditionNode, ...boardNodeTypes };
 const edgeTypes = { status: StatusEdge };
 
 // ============================================================================
@@ -346,7 +461,7 @@ function Sidebar({ onAdd }) {
             </section>`;
         })}
       </div>
-      <div className="sidebar-hint">Arraste os ícones para a tela. Ligue os pontos das bordas para conectar. <kbd>Delete</kbd> apaga.</div>
+      <div className="sidebar-hint">Arraste os ícones para a tela. Ligue os pontos das bordas para conectar. <b>Arraste no vazio</b> para selecionar vários (ou <kbd>Shift</kbd>+clique). Mover a tela: <kbd>Espaço</kbd>+arrastar ou botão direito. <kbd>Delete</kbd> apaga.</div>
     </aside>`;
 }
 
@@ -395,7 +510,7 @@ function Secret({ value, placeholder, onChange }) {
   </div>`;
 }
 
-function RequestEditor({ value, onChange, inherited, methodOptions, upstream = [] }) {
+function RequestEditor({ value, onChange, inherited, methodOptions, upstream = [], urlHint }) {
   const req = value || {};
   const auth = req.auth || { type: 'none' };
   const headers = req.headers || [];
@@ -419,6 +534,12 @@ function RequestEditor({ value, onChange, inherited, methodOptions, upstream = [
     <div className="req-editor">
       ${methodOptions && html`<label>Método
         <${Select} value=${req.method || 'GET'} options=${methodOptions.map((m) => [m, m])} onChange=${(v) => set({ method: v })} /></label>`}
+      ${methodOptions && html`<label>URL da requisição
+        <input value=${req.url || ''} placeholder=${urlHint ? `${urlHint} (padrão)` : 'https://api.empresa.com/users/login'}
+          onChange=${(e) => set({ url: e.target.value })} /></label>`}
+      ${bodyType === 'none' && (req.body || '').trim() && html`<div className="hint error">
+        Há um body salvo, mas o formato está "Sem body": ele <b>não é enviado</b>.
+        <button type="button" className="link-btn" onClick=${() => { set({ bodyType: 'json' }); setTab('body'); }}>Enviar como JSON</button></div>`}
       <div className="tabs">
         ${tabs.map(([k, l, on]) => html`<button key=${k} type="button" className=${'tab' + (tab === k ? ' active' : '')} onClick=${() => setTab(k)}>
           ${l}${on && html`<span className="tab-dot"></span>`}</button>`)}
@@ -550,6 +671,24 @@ WHERE ativo = true
 ORDER BY criado_em DESC
 LIMIT 50;`;
 
+// Resposta HTTP: status, URL chamada, corpo da resposta e token extraído
+function HttpResult({ result }) {
+  if (!result) return null;
+  const color = STATUS_COLORS[result.status] || STATUS_COLORS.idle;
+  let body = result.response || '';
+  try { if (/^\s*[\[{]/.test(body)) body = JSON.stringify(JSON.parse(body), null, 2); } catch { /* corpo truncado */ }
+  return html`<div className="result" style=${{ borderColor: color }}>
+    <div className="result-head" style=${{ color }}>
+      <span className="dot" style=${{ background: color }}></span>${STATUS_TEXT[result.status] || result.status} — ${result.label}
+    </div>
+    <div className="result-detail">${result.detail}</div>
+    <${RunOutput} result=${result} />
+    ${result.response !== undefined && html`<div className="out-label">Resposta do servidor</div>
+      <pre className="out">${body || '(vazia)'}</pre>`}
+    ${result.checked_at && html`<div className="result-time">${new Date(result.checked_at * 1000).toLocaleTimeString('pt-BR')}</div>`}
+  </div>`;
+}
+
 function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDelete, onDuplicate, onClose }) {
   const def = KINDS[node.data.kind];
   const d = node.data;
@@ -571,6 +710,13 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
     try { setLocalResult(await postJson('/api/node/run', { node, nodes, edges })); }
     catch (err) { setLocalResult({ status: 'error', label: 'ERRO', detail: String(err), checked_at: Date.now() / 1000 }); }
     setRunning(false);
+  };
+  const sendRequest = async () => {
+    setRunning(true);
+    try { setLocalResult(await postJson('/api/node/request', { node, nodes, edges })); }
+    catch (err) { setLocalResult({ status: 'error', label: 'ERRO', detail: String(err), checked_at: Date.now() / 1000 }); }
+    setRunning(false);
+    loadVars();
   };
   const loadVars = () => fetch('/api/vars').then((r) => r.json()).then((v) => setLiveVars(v[node.id] || { vars: {} }));
   const clearVars = () => fetch(`/api/vars/${node.id}`, { method: 'DELETE' }).then(loadVars);
@@ -596,10 +742,25 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
         ${def.fields.map((f) => html`<label key=${f.key}>${f.label}<${Field} field=${f} value=${d[f.key]} onChange=${set(f.key)} /></label>`)}
         <label>Descrição<${Field} field=${{ type: 'textarea', placeholder: 'O que este componente faz…' }} value=${d.description} onChange=${set('description')} /></label>
 
+        ${(http || python || postgres) && html`<div className="flow-toggle">
+          <label>No "Executar fluxo"
+            <${Select} value=${d.runInFlow === true ? 'yes' : d.runInFlow === false ? 'no' : 'auto'}
+              onChange=${(v) => set('runInFlow')(v === 'yes' ? true : v === 'no' ? false : undefined)}
+              options=${[['auto', 'Automático'], ['yes', 'Sempre executar'], ['no', 'Não executar']]} /></label>
+          <div className="hint">${nodeAction(node)
+            ? html`<b>Executa</b> ${python ? 'o código' : postgres ? 'a query' : 'a requisição configurada abaixo'} quando você clicar em ▶ Executar fluxo.`
+            : html`<b>Não executa</b> no fluxo${http ? ' (configure método/body/token e a URL abaixo, ou escolha "Sempre executar")' : python ? ' (escreva o código)' : postgres ? ' (escreva a query)' : ''}.`}</div>
+        </div>`}
+
         ${http && html`<${React.Fragment}>
           <div className="section-title">Requisição (conexão)</div>
           <div className="hint">Método, token, headers e body usados pelas conexões que testam este nó via HTTP. Cada conexão pode sobrescrever.</div>
-          <${RequestEditor} value=${d.request} onChange=${set('request')} methodOptions=${HTTP_METHODS} upstream=${upstream} />
+          <${RequestEditor} value=${d.request} onChange=${set('request')} methodOptions=${HTTP_METHODS} upstream=${upstream}
+            urlHint=${nodeUrlHint(d)} />
+          <button className="btn primary" onClick=${sendRequest} disabled=${running}
+            title="Envia a requisição real configurada acima e mostra a resposta">
+            ${running ? html`<span className="spinner"></span> Enviando…` : html`<${Play} size=${14} /> Enviar requisição e ver resposta`}</button>
+          ${result && html`<${HttpResult} result=${result} />`}
 
           <div className="section-title">Saída · variáveis da resposta</div>
           <div className="hint">Use quando esta API devolve um token (login). Os próximos nós usam <code>{{token}}</code> ou "Usar token de um nó anterior".</div>
@@ -622,7 +783,7 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
             </div>
             ${Object.keys(liveVars.vars || {}).length
               ? html`<div className="vars">${Object.entries(liveVars.vars).map(([k, v]) => html`<div key=${k}><code>{{${k}}}</code><span>${v}</span></div>`)}</div>`
-              : html`<div className="hint">Nenhum ainda. Teste a conexão que chega neste nó (o login) ou execute o fluxo.</div>`}
+              : html`<div className="hint">Nenhum ainda. Clique em <b>Enviar requisição e ver resposta</b> acima.</div>`}
           </div>`}
         <//>`}
 
@@ -660,6 +821,94 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
             <${RunOutput} result=${result} />
             ${result.checked_at && html`<div className="result-time">Executado: ${new Date(result.checked_at * 1000).toLocaleTimeString('pt-BR')}</div>`}
           </div>`}
+        <//>`}
+      </div>
+      <footer>
+        <button className="btn" onClick=${onDuplicate}><${Copy} size=${14} /> Duplicar</button>
+        <button className="btn danger" onClick=${onDelete}><${Trash2} size=${14} /> Excluir</button>
+      </footer>
+    </div>`;
+}
+
+function ConditionPanel({ node, nodes, getLastResult, onChange, onDelete, onDuplicate, onClose }) {
+  const d = node.data;
+  const set = (k) => (v) => onChange({ [k]: v });
+  const rules = d.rules || [];
+  const setRule = (i, patch) => set('rules')(rules.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  const devices = nodes.filter((n) => n.type === 'device');
+  const fileRef = useRef(null);
+  const [uploading, setUploading] = useState(false);
+  const upload = async (file) => {
+    if (!file) return;
+    setUploading(true);
+    const res = await fetch('/api/upload', { method: 'POST', headers: { 'Content-Type': file.type }, body: file })
+      .then((r) => r.json()).catch((err) => ({ error: String(err) }));
+    setUploading(false);
+    if (res.url) onChange({ src: res.url, content: 'image' }); else alert(res.error || 'Falha ao enviar a imagem');
+  };
+  const sim = evalCondition(d, getLastResult);
+
+  return html`
+    <div className="panel">
+      <header>
+        <div className="panel-icon" style=${{ background: '#7c3aed' }}><${GitBranch} size=${18} color="white" /></div>
+        <div><div className="panel-kind">Condição (SE)</div><div className="panel-title">${d.label || 'Condição'}</div></div>
+        <button className="icon-btn" onClick=${onClose} title="Fechar"><${X} size=${16} /></button>
+      </header>
+      <div className="panel-body">
+        <div className="cond-explain"><${Zap} size=${15} />
+          <div>Este elemento fica <b>oculto</b>. Ele só aparece ao clicar em <b>▶ Executar fluxo</b>, e somente se a regra abaixo for verdadeira.
+          Fora da execução ele aparece tracejado, só para você posicionar e editar.</div></div>
+        <label>Nome<input value=${d.label || ''} onChange=${(e) => set('label')(e.target.value)} placeholder="ex.: WhatsApp enviado" /></label>
+
+        <div className="section-title">Regra (SE)</div>
+        ${rules.map((r, i) => html`<${React.Fragment} key=${i}>
+          ${i > 0 && html`<div className="cond-join">
+            <${Segmented} value=${d.join || 'and'} onChange=${set('join')}
+              options=${[['and', 'Todas as regras precisam ser verdadeiras', html`<span className="seg-text">E</span>`], ['or', 'Basta uma regra ser verdadeira', html`<span className="seg-text">OU</span>`]]} />
+          </div>`}
+          <div className="cond-rule">
+            <div className="row">
+              <label>Nó<${Select} value=${r.node || ''} onChange=${(v) => setRule(i, { node: v })}
+                options=${[['', '— escolha o nó —'], ...devices.map((n) => [n.id, nodeName(n)])]} /></label>
+              <button type="button" className="icon-btn" title="Remover regra" onClick=${() => set('rules')(rules.filter((_, j) => j !== i))}><${X} size=${14} /></button>
+            </div>
+            <div className="row">
+              <label>Campo<${Select} value=${r.field || 'code'} options=${COND_FIELDS} onChange=${(v) => setRule(i, { field: v })} /></label>
+              <label>Operador<${Select} value=${r.op || 'eq'} options=${COND_OPS} onChange=${(v) => setRule(i, { op: v })} /></label>
+            </div>
+            <label>Valor<input value=${r.value ?? ''} onChange=${(e) => setRule(i, { value: e.target.value })}
+              placeholder=${(r.field || 'code') === 'code' ? '200   ou   200,201   ou   2xx' : (r.field === 'status' ? 'ok · atenção · falha' : 'texto (like aceita % e _)')} /></label>
+          </div>
+        <//>`)}
+        <button type="button" className="btn" onClick=${() => set('rules')([...rules, { node: rules[0]?.node || '', field: 'code', op: 'eq', value: '' }])}>
+          <${Plus} size=${14} /> Adicionar regra (E / OU)</button>
+        <div className="hint">
+          <b>igual / diferente</b> aceitam lista (<code>200,201</code>) e faixa (<code>2xx</code>, <code>4xx</code>).
+          <b>like</b> ignora maiúsculas e acentos: <code>sucesso</code> encontra "Sucesso" e "SUCESSO"; use <code>%</code> como curinga (<code>%enviad%</code>).
+        </div>
+        <div className=${'cond-sim ' + (sim.ok === true ? 'yes' : sim.ok === false ? 'no' : '')}>
+          Com o último resultado: ${sim.ok === null ? 'ainda sem resultado (teste ou execute o nó)' : sim.ok ? 'APARECERIA ✓' : 'NÃO apareceria ✗'}
+          ${sim.parts.filter((x) => x.ok !== null).map((x, i) => html`<div key=${i} className="muted">${ruleText(x.rule, nodes)} → valor atual: ${String(x.actual).slice(0, 40) || '(vazio)'}</div>`)}
+        </div>
+
+        <div className="section-title">O que mostrar</div>
+        <${Segmented} value=${d.content || 'text'} onChange=${set('content')}
+          options=${[['text', 'Texto', html`<span className="seg-text">Texto</span>`], ['image', 'Imagem (PNG, JPG…)', html`<span className="seg-text">Imagem</span>`]]} />
+        ${(d.content || 'text') === 'image' ? html`<${React.Fragment}>
+          <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" ref=${fileRef} style=${{ display: 'none' }}
+            onChange=${(e) => { upload(e.target.files[0]); e.target.value = ''; }} />
+          ${d.src && html`<img className="cond-preview" src=${d.src} alt="" />`}
+          <button type="button" className="btn" onClick=${() => fileRef.current.click()} disabled=${uploading}>
+            <${ImagePlus} size=${14} /> ${uploading ? 'Enviando…' : d.src ? 'Trocar imagem' : 'Escolher imagem'}</button>
+          <div className="hint">Dica: arraste o elemento para cima do nó (ex.: em cima da API de envio) e ajuste o tamanho pelas bordas.</div>
+        <//>` : html`<${React.Fragment}>
+          <label>Texto<textarea rows="3" value=${d.text || ''} onChange=${(e) => set('text')(e.target.value)} placeholder="✅ Mensagem enviada!" /></label>
+          <div className="row">
+            <label>Tamanho<input type="number" value=${d.fontSize || 18} onChange=${(e) => set('fontSize')(e.target.value)} /></label>
+            <label>Cor<input type="color" value=${d.textColor || '#0f172a'} onInput=${(e) => set('textColor')(e.target.value)} /></label>
+            <label>Fundo<input type="color" value=${d.bg || '#ffffff'} onInput=${(e) => set('bg')(e.target.value)} /></label>
+          </div>
         <//>`}
       </div>
       <footer>
@@ -812,7 +1061,7 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
             </div>
             <div className="result-detail">${result.detail}</div>
             <${RunOutput} result=${result} />
-            ${result.response && html`<details className="result-response"><summary>Resposta do servidor</summary><pre>${result.response}</pre></details>`}
+            ${result.response && html`<details className="result-response" open><summary>Resposta do servidor</summary><pre>${result.response}</pre></details>`}
             <div className="result-time">Último teste: ${new Date(result.checked_at * 1000).toLocaleTimeString('pt-BR')}</div>
           </div>`}
       </div>
@@ -825,27 +1074,55 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
 // ============================================================================
 const hasTest = (e) => (e.data?.check?.type || 'none') !== 'none';
 
-// Ordem de execução: segue o sentido das setas a partir dos nós de origem
-// (sem conexões chegando), da esquerda para a direita. Ciclos vão para o final.
-function executionOrder(nodes, edges) {
-  const runnable = edges.filter(hasTest);
-  const pos = Object.fromEntries(nodes.map((n) => [n.id, n.position || { x: 0, y: 0 }]));
-  const byPos = (a, b) => (pos[a]?.x ?? 0) - (pos[b]?.x ?? 0) || (pos[a]?.y ?? 0) - (pos[b]?.y ?? 0);
-  const indeg = Object.fromEntries(nodes.map((n) => [n.id, 0]));
-  runnable.forEach((e) => { indeg[e.target] = (indeg[e.target] || 0) + 1; });
+// O que o próprio nó executa no "Executar fluxo":
+//   'request' → API com requisição configurada (método/body/token/URL) · 'run' → Python com código / PostgreSQL com query
+function nodeAction(n) {
+  if (n?.type !== 'device') return null;
+  const d = n.data || {};
+  if (d.runInFlow === false) return null;
+  if (isPython(d)) return (d.code || '').trim() ? 'run' : null;
+  if (isPostgres(d)) return (d.query || '').trim() ? 'run' : null;
+  if (!HTTP_KINDS.includes(d.kind)) return null;
+  const r = d.request || {};
+  const hasUrl = !!(nodeUrlHint(d) || (r.url || '').includes('://'));
+  if (d.runInFlow === true) return hasUrl ? 'request' : null;
+  const configured = r.url || (r.method && r.method !== 'GET') || (r.bodyType && r.bodyType !== 'none')
+    || (r.auth?.type && r.auth.type !== 'none') || (r.headers || []).some((h) => h.key);
+  return configured && hasUrl ? 'request' : null;
+}
+const ACTION_NAME = { request: 'REQUISIÇÃO', run: 'EXECUTAR' };
 
-  const queue = nodes.map((n) => n.id).filter((id) => !indeg[id]).sort(byPos);
-  const order = [], used = new Set();
+// Plano de execução: percorre os nós no sentido das setas (da esquerda para a direita).
+// Para cada nó: primeiro os testes das conexões que chegam nele, depois a ação do próprio nó
+// (requisição da API, código Python, query) — a não ser que uma conexão já faça a mesma coisa.
+function executionPlan(nodes, edges) {
+  const dev = nodes.filter((n) => n.type === 'device');
+  const ids = new Set(dev.map((n) => n.id));
+  const links = edges.filter((e) => ids.has(e.source) && ids.has(e.target));
+  const pos = Object.fromEntries(dev.map((n) => [n.id, n.position || { x: 0, y: 0 }]));
+  const byPos = (a, b) => (pos[a]?.x ?? 0) - (pos[b]?.x ?? 0) || (pos[a]?.y ?? 0) - (pos[b]?.y ?? 0);
+  const indeg = Object.fromEntries(dev.map((n) => [n.id, 0]));
+  links.forEach((e) => { indeg[e.target]++; });
+  const queue = dev.map((n) => n.id).filter((id) => !indeg[id]).sort(byPos);
+  const order = [], seen = new Set();
   while (queue.length) {
     const id = queue.shift();
-    const outs = runnable.filter((e) => e.source === id && !used.has(e.id)).sort((a, b) => byPos(a.target, b.target));
-    for (const e of outs) {
-      order.push(e); used.add(e.id);
-      if (--indeg[e.target] === 0) queue.push(e.target);
-    }
+    if (seen.has(id)) continue;
+    seen.add(id); order.push(id);
+    links.filter((e) => e.source === id).sort((a, b) => byPos(a.target, b.target))
+      .forEach((e) => { if (--indeg[e.target] === 0) queue.push(e.target); });
   }
-  runnable.filter((e) => !used.has(e.id)).sort((a, b) => byPos(a.source, b.source)).forEach((e) => order.push(e));
-  return order;
+  dev.map((n) => n.id).filter((id) => !seen.has(id)).sort(byPos).forEach((id) => order.push(id)); // ciclos
+
+  const plan = [];
+  for (const id of order) {
+    const ins = links.filter((e) => e.target === id && hasTest(e)).sort((a, b) => byPos(a.source, b.source));
+    ins.forEach((e) => plan.push({ kind: 'edge', id: e.id }));
+    const act = nodeAction(dev.find((n) => n.id === id));
+    const covered = ins.some((e) => (e.data.check.type === 'http' && act === 'request') || (e.data.check.type === 'run' && act === 'run'));
+    if (act && !covered) plan.push({ kind: 'node', id, action: act });
+  }
+  return plan.map((st, i) => ({ ...st, key: `${st.kind}:${st.id}`, index: i, state: 'queued' }));
 }
 
 function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
@@ -856,6 +1133,7 @@ function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
   const fail = done.length - ok - warn;
   const running = run.phase === 'running';
   const secs = (((run.finishedAt || Date.now()) - run.startedAt) / 1000).toFixed(1);
+  const shown = run.conditions?.shown || 0;
 
   return html`
     <div className="run-panel nodrag nopan nowheel">
@@ -867,12 +1145,20 @@ function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
       ${run.paused > 0 && html`<div className="run-note">⏸ ${run.paused} monitoramento(s) contínuo(s) pausado(s) — voltam ao clicar em OK.</div>`}
       <ol className="run-steps">
         ${run.steps.map((s) => {
-          const e = edges.find((x) => x.id === s.edgeId);
           const st = s.state === 'done' ? s.result.status : s.state === 'running' ? 'running' : 'pending';
-          return html`<li key=${s.edgeId} onClick=${() => onSelect(s.edgeId)} title=${s.result?.detail || ''}>
-            <span className="step-badge" style=${{ background: STATUS_COLORS[st] }}>${s.index + 1}</span>
+          let name, sub;
+          if (s.kind === 'node') {
+            const n = nodes.find((x) => x.id === s.id);
+            name = html`<${React.Fragment}>${ACTION_NAME[s.action]} <span className="muted">${nodeName(n)}</span><//>`;
+            sub = s.id;
+          } else {
+            const e = edges.find((x) => x.id === s.id);
+            name = html`<${React.Fragment}>${e?.data?.label || (e?.data?.check?.type || '').toUpperCase()} <span className="muted">${label(e?.source)} → ${label(e?.target)}</span><//>`;
+          }
+          return html`<li key=${s.key} onClick=${() => onSelect(s)} title=${s.result?.detail || ''}>
+            <span className=${'step-badge' + (s.kind === 'node' ? ' node-step' : '')} style=${{ background: STATUS_COLORS[st] }}>${s.index + 1}</span>
             <div className="run-step-text">
-              <div className="run-step-name">${e?.data?.label || (e?.data?.check?.type || '').toUpperCase()} <span className="muted">${label(e?.source)} → ${label(e?.target)}</span></div>
+              <div className="run-step-name">${name}</div>
               <div className="run-step-res" style=${{ color: STATUS_COLORS[st] }}>
                 ${s.state === 'done' ? s.result.label : s.state === 'running' ? 'Executando…' : s.state === 'cancelled' ? 'Cancelado' : 'Na fila'}</div>
             </div>
@@ -883,6 +1169,7 @@ function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
         <span className="pill green">${ok} ok</span>
         ${warn > 0 && html`<span className="pill amber">${warn} atenção</span>`}
         <span className="pill red">${fail} falha(s)</span>
+        ${run.conditions?.total > 0 && html`<span className="pill violet" title="Elementos de Condição (SE) exibidos">SE: ${shown}/${run.conditions.total} exibido(s)</span>`}
       </div>`}
       <div className="run-actions">
         ${running
@@ -954,22 +1241,36 @@ function Flow() {
     return () => { closed = true; clearTimeout(retry); clearInterval(keepAlive); ws && ws.close(); };
   }, []);
 
-  const runMap = useMemo(() => (run ? Object.fromEntries(run.steps.map((s) => [s.edgeId, s])) : null), [run]);
+  const runMap = useMemo(() => (run ? Object.fromEntries(run.steps.filter((s) => s.kind === 'edge').map((s) => [s.id, s])) : null), [run]);
+  const nodeRun = useMemo(() => (run ? Object.fromEntries(run.steps.filter((s) => s.kind === 'node').map((s) => [s.id, s])) : null), [run]);
 
-  // status de cada nó = pior status das conexões que chegam nele
-  // (durante a execução manual, usa o resultado da execução)
+  // status de cada nó = pior status entre as conexões que chegam nele e a requisição/execução
+  // do próprio nó (ex.: login com 401 → amarelo). Durante o Executar fluxo usa o resultado da execução.
   const nodeStatus = useMemo(() => {
     const rank = { online: 1, warning: 2, offline: 3, error: 3 };
     const out = {};
+    const add = (id, s) => { if (s && rank[s] && (!out[id] || rank[s] > rank[out[id]])) out[id] = s; };
     for (const e of edges) {
-      let s;
-      if (runMap) s = runMap[e.id]?.state === 'done' ? runMap[e.id].result.status : null;
-      else s = isMonitored(e) && results[e.id] ? results[e.id].status : null;
-      if (!s) continue;
-      if (!out[e.target] || rank[s] > rank[out[e.target]]) out[e.target] = s;
+      if (runMap) add(e.target, runMap[e.id]?.state === 'done' ? runMap[e.id].result.status : null);
+      else add(e.target, isMonitored(e) && results[e.id] ? results[e.id].status : null);
     }
+    if (nodeRun) Object.values(nodeRun).forEach((st) => st.state === 'done' && add(st.id, st.result.status));
+    else Object.entries(nodeResults).forEach(([id, r]) => add(id, r?.status));
     return out;
-  }, [edges, results, runMap]);
+  }, [edges, results, runMap, nodeRun, nodeResults]);
+
+  // resultado de um nó para as Condições (SE): a ação do próprio nó ou a última conexão que chega nele
+  const resultFor = (id, edgeRes, ownRes) => {
+    if (ownRes) return ownRes;
+    const ins = edges.filter((e) => e.target === id).map((e) => edgeRes(e.id)).filter(Boolean);
+    return ins.find((r) => r.code != null) || ins[ins.length - 1] || null;
+  };
+  const runResultFor = useCallback((id) => {
+    if (!run) return null;
+    const own = nodeRun[id]?.state === 'done' ? nodeRun[id].result : null;
+    return resultFor(id, (eid) => (runMap[eid]?.state === 'done' ? runMap[eid].result : null), own);
+  }, [run, edges]);
+  const lastResultFor = useCallback((id) => resultFor(id, (eid) => results[eid], nodeResults[id]), [edges, results, nodeResults]);
 
   // ---------- executar fluxo (play) ----------
   const setMonitorPaused = (paused) => fetch('/api/monitor', {
@@ -979,8 +1280,8 @@ function Flow() {
 
   const runFlow = async () => {
     if (run) return;
-    const order = executionOrder(nodes, edges);
-    if (!order.length) { alert('Nenhuma conexão com tipo de teste configurado (ping, tcp, http, cURL ou executar).'); return; }
+    const order = executionPlan(nodes, edges);
+    if (!order.length) { alert('Nada para executar: configure um teste nas conexões ou uma requisição / código / query nos nós.'); return; }
 
     // 1) pausa os monitoramentos contínuos ativos (as flags das conexões não são alteradas,
     //    então ao retomar voltam exatamente os que estavam ativos)
@@ -990,7 +1291,7 @@ function Flow() {
     // 2) executa cada conexão na ordem do fluxo
     cancelRun.current = false;
     setSelected(null);
-    setRun({ phase: 'running', steps: order.map((e, i) => ({ edgeId: e.id, index: i, state: 'queued' })), paused, startedAt: Date.now() });
+    setRun({ phase: 'running', steps: order, paused, startedAt: Date.now() });
     const update = (fn) => setRun((r) => r && { ...r, steps: r.steps.map(fn) });
 
     for (let i = 0; i < order.length; i++) {
@@ -1000,11 +1301,14 @@ function Flow() {
       }
       update((s) => (s.index === i ? { ...s, state: 'running' } : s));
       let result;
+      const step = order[i];
       try {
-        result = await fetch('/api/check', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ edge: order[i], nodes, edges }),
-        }).then((r) => r.json());
+        if (step.kind === 'edge') {
+          result = await postJson('/api/check', { edge: edges.find((e) => e.id === step.id), nodes, edges });
+        } else {
+          const node = nodes.find((n) => n.id === step.id);
+          result = await postJson(step.action === 'request' ? '/api/node/request' : '/api/node/run', { node, nodes, edges });
+        }
       } catch (err) {
         result = { status: 'error', label: 'ERRO', detail: String(err) };
       }
@@ -1012,7 +1316,19 @@ function Flow() {
     }
 
     // 3) fica na tela com o resultado até o usuário clicar em OK
-    setRun((r) => r && { ...r, phase: 'done', finishedAt: Date.now(), cancelled: cancelRun.current });
+    setRun((r) => {
+      if (!r) return r;
+      const byKey = Object.fromEntries(r.steps.map((s) => [s.key, s]));
+      const get = (id) => {
+        const own = byKey[`node:${id}`]?.result;
+        if (own) return own;
+        const ins = edges.filter((e) => e.target === id).map((e) => byKey[`edge:${e.id}`]?.result).filter(Boolean);
+        return ins.find((x) => x.code != null) || ins[ins.length - 1] || null;
+      };
+      const conds = nodes.filter((n) => n.type === 'condition');
+      const shown = conds.filter((n) => evalCondition(n.data, get).ok === true).length;
+      return { ...r, phase: 'done', finishedAt: Date.now(), cancelled: cancelRun.current, conditions: { total: conds.length, shown } };
+    });
   };
 
   // 4) OK: fecha a execução e retoma os monitoramentos que estavam ativos
@@ -1040,6 +1356,16 @@ function Flow() {
 
   // ---------- criar nós ----------
   const createNode = useCallback((item, position) => {
+    if (item.kind === 'condition') {
+      const node = {
+        id: uid('c'), type: 'condition', position, width: 180, height: 110,
+        data: { kind: 'condition', label: 'Condição', content: 'text', text: '✅ Mensagem enviada!', fontSize: 18,
+                rules: [{ node: '', field: 'code', op: 'eq', value: '200' }], join: 'and', ...(item.defaults || {}) },
+      };
+      setNodes((nds) => nds.concat(node));
+      setSelected({ type: 'node', id: node.id });
+      return;
+    }
     const def = KINDS[item.kind];
     const node = {
       id: uid('n'), type: 'device', position,
@@ -1198,6 +1524,11 @@ function Flow() {
   };
   const deleteEdge = (id) => { setEdges((eds) => eds.filter((e) => e.id !== id)); setSelected(null); };
   const duplicateNode = (node) => {
+    if (node.type === 'condition') {
+      setNodes((nds) => nds.concat({ ...node, id: uid('c'), selected: false, position: { x: node.position.x + 40, y: node.position.y + 40 },
+        data: { ...node.data, label: `${node.data.label || 'Condição'} (cópia)` } }));
+      return;
+    }
     const { label, ...rest } = node.data;
     createNode({ kind: node.data.kind, label: `${label} (cópia)`, defaults: rest },
       { x: node.position.x + 40, y: node.position.y + 40 });
@@ -1236,7 +1567,7 @@ function Flow() {
   const selEdge = selected?.type === 'edge' ? edges.find((e) => e.id === selected.id) : null;
 
   return html`
-    <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap }}>
+    <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes }}>
       <div className="layout">
         <${Sidebar} onAdd=${addAtCenter} />
         <main className=${'canvas tool-' + tool.split(':')[0]} ref=${wrapper}>
@@ -1254,6 +1585,9 @@ function Flow() {
             onEdgeClick=${(_, e) => setSelected({ type: 'edge', id: e.id })}
             onPaneClick=${onPaneClick}
             onNodeDragStart=${onNodeDragStart} onNodeDrag=${onNodeDrag} onNodeDragStop=${() => { frameDrag.current = null; }}
+            selectionOnDrag=${tool === 'select'} panOnDrag=${tool === 'select' ? [1, 2] : true}
+            selectionMode=${SelectionMode.Partial} multiSelectionKeyCode=${['Shift', 'Control', 'Meta']}
+            panActivationKeyCode="Space" onPaneContextMenu=${(e) => e.preventDefault()}
             elevateNodesOnSelect=${false}
             onNodesDelete=${() => setSelected(null)} onEdgesDelete=${() => setSelected(null)}
             onMoveEnd=${() => loaded && save()}
@@ -1267,7 +1601,7 @@ function Flow() {
           >
             <${Background} gap=${20} size=${1.2} color="#cbd5e1" />
             <${Controls} position="bottom-left" />
-            <${MiniMap} pannable zoomable nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : boardMiniColor(n))} position="bottom-right" />
+            <${MiniMap} pannable zoomable nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : n.type === 'condition' ? '#c4b5fd' : boardMiniColor(n))} position="bottom-right" />
             <${Panel} position="top-left" className="toolbar">
               <span className=${'ws ' + (wsOnline ? 'on' : 'off')} title="Conexão com o servidor Python"></span>
               <span className="pill green">${counts.online} online</span>
@@ -1285,7 +1619,7 @@ function Flow() {
             <//>
             ${run && html`<${Panel} position="top-right">
               <${RunPanel} run=${run} edges=${edges} nodes=${nodes} onOk=${finishRun}
-                onStop=${() => { cancelRun.current = true; }} onSelect=${selectEdge} />
+                onStop=${() => { cancelRun.current = true; }} onSelect=${(st) => setSelected({ type: st.kind, id: st.id })} />
             <//>`}
             ${tool !== 'select' && html`<${Panel} position="bottom-center" className="tool-hint">
               ${tool === 'pen' ? 'Desenhe na tela · Esc para sair da caneta' : tool === 'image' ? 'Escolha a imagem' : 'Clique na tela para inserir · Esc cancela'}
@@ -1296,6 +1630,9 @@ function Flow() {
               <//>`}
           <//>
         </main>
+        ${selNode?.type === 'condition' && html`<${ConditionPanel} key=${selNode.id} node=${selNode} nodes=${nodes}
+            getLastResult=${lastResultFor} onChange=${(p) => updateNode(selNode.id, p)}
+            onDelete=${() => deleteNode(selNode.id)} onDuplicate=${() => duplicateNode(selNode)} onClose=${() => setSelected(null)} />`}
         ${selNode?.type === 'device' && html`<${NodePanel} key=${selNode.id} node=${selNode} nodes=${nodes} edges=${edges} nodeResult=${nodeResults[selNode.id]}
             onChange=${(p) => updateNode(selNode.id, p)} onDelete=${() => deleteNode(selNode.id)}
             onResizable=${(on) => setNodeResizable(selNode.id, on)}

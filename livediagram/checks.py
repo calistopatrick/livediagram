@@ -182,6 +182,8 @@ async def check_http(url: str, method: str = "GET", timeout: float = 5.0,
     url = (url or "").strip()
     if not url:
         return _result("error", "SEM URL", detail="Informe a URL na conexão ou no nó de destino")
+    if " " in url:
+        return _result("error", "URL INVÁLIDA", detail=f"A URL tem espaços: {url!r}. Informe só o endereço (https://…).")
     if "://" not in url:
         url = "http://" + url
 

@@ -141,6 +141,44 @@ class Ctx:
         return order
 
 
+_URL_IN_TEXT = re.compile(r"""https?://[^\s'"]+""")
+
+
+def clean_url(value: str | None) -> str:
+    """Aceita URL normal ou um comando colado ('curl -v https://api…') e devolve só a URL."""
+    v = (value or "").strip()
+    if v and (" " in v or v.lower().startswith("curl")):
+        m = _URL_IN_TEXT.search(v)
+        return m.group(0) if m else v
+    return v
+
+
+def node_url(d: dict, for_request: bool = False) -> str:
+    """URL de um nó. for_request=True prioriza a 'URL da requisição' configurada no nó."""
+    base = clean_url(d.get("url"))
+    health = clean_url(d.get("healthPath"))
+    if for_request:
+        req_url = clean_url((d.get("request") or {}).get("url"))
+        if "://" in req_url:
+            return req_url
+        if req_url and "://" in base:
+            return base.rstrip("/") + "/" + req_url.lstrip("/")
+    if "://" in health:
+        return health
+    if "://" in base:
+        return base.rstrip("/") + health
+    return ""
+
+
+def node_request_cfg(node: dict) -> dict:
+    """Configuração para executar a requisição configurada no próprio nó."""
+    d = ndata(node)
+    req = d.get("request") or {}
+    return {"type": "http", "url": node_url(d, for_request=True), "method": req.get("method") or "GET",
+            "request": merge_requests(req, {}), "timeout": float(d.get("requestTimeout") or 15),
+            "verify_ssl": d.get("verify_ssl", True) is not False, "_source": node["id"], "_target": node["id"]}
+
+
 # --------------------------------------------------------------------------- #
 # Resolve o alvo do teste: usa o que foi configurado na conexão ou,
 # se vazio, puxa IP/URL/porta do nó de destino.
@@ -156,12 +194,12 @@ def build_check_config(edge: dict, nodes_by_id: dict[str, dict], force: bool = F
     target = (nodes_by_id.get(edge.get("target")) or {}).get("data") or {}
     host = check.get("host") or target.get("ip") or target.get("host") or target.get("hostname") or ""
     port = check.get("port") or target.get("port") or ""
-    url = check.get("url") or ""
-    health = (target.get("healthPath") or "").strip()
+    url = clean_url(check.get("url"))
+    health = clean_url(target.get("healthPath"))
     if not url and "://" in health:          # endpoint de health já é uma URL completa
         url = health
-    if not url and target.get("url"):
-        url = target["url"].rstrip("/") + health
+    if not url and "://" in clean_url(target.get("url")):
+        url = clean_url(target["url"]).rstrip("/") + health
     if not url and host and check.get("type") in ("http", "curl"):
         url = f"http://{host}" + (f":{port}" if port else "") + health
 
@@ -252,18 +290,14 @@ async def refresh_node(node_id: str, ctx: Ctx) -> dict:
         if is_runnable(node):
             await run_node(node, ctx)
         elif ndata(node).get("kind") in HTTP_KINDS:
-            # usa a conexão HTTP que chega no nó (é ela que faz o login)…
-            edge = next((e for e in ctx.edges if e.get("target") == node_id
-                         and ((e.get("data") or {}).get("check") or {}).get("type") == "http"), None)
-            if edge:
-                cfg = build_check_config(edge, ctx.nodes, force=True)
-                await execute_edge_check(edge["id"], cfg, ctx)
-            else:   # …ou a própria requisição configurada no nó
-                d = ndata(node)
-                req = d.get("request") or {}
-                cfg = {"type": "http", "url": d.get("url") or "", "method": req.get("method") or "GET",
-                       "request": merge_requests(req, {}), "timeout": 10, "_source": node_id, "_target": node_id}
-                await run_http_like(cfg, ctx)
+            cfg = node_request_cfg(node)
+            if cfg["url"]:      # requisição configurada no próprio nó (ex.: POST de login)
+                await run_node_request(node, ctx)
+            else:               # sem URL no nó → usa a conexão HTTP que chega nele
+                edge = next((e for e in ctx.edges if e.get("target") == node_id
+                             and ((e.get("data") or {}).get("check") or {}).get("type") == "http"), None)
+                if edge:
+                    await execute_edge_check(edge["id"], build_check_config(edge, ctx.nodes, force=True), ctx)
     finally:
         ctx.refreshing.discard(node_id)
     return (state.node_vars.get(node_id) or {}).get("vars", {})
@@ -312,6 +346,13 @@ async def resolve_values(obj, context_node: str | None, ctx: Ctx, skip_self: boo
     return values, sources, missing
 
 
+def pretty_name(name: str, ctx: Ctx) -> str:
+    """{{n-abc123.token}} → {{API - Autenticação.token}} (para mensagens)."""
+    scope, var = split_name(name)
+    node = ctx.nodes.get(scope) if scope and scope != "env" else None
+    return "{{" + (f"{node_label(node)}.{var}" if node else name) + "}}"
+
+
 def public_result(result: dict) -> dict:
     """Remove campos internos e mascara variáveis antes de mandar ao navegador."""
     out = {k: v for k, v in result.items() if not k.startswith("_")}
@@ -326,14 +367,19 @@ async def run_http_like(cfg: dict, ctx: Ctx) -> dict:
     keys = ("url", "host", "request") if cfg.get("type") == "http" else ("url", "host")
     values, sources, missing = await resolve_values({k: cfg.get(k) for k in keys}, cfg.get("_source"), ctx)
     if missing:
-        names = ", ".join("{{" + m + "}}" for m in missing)
-        return _result("error", "VARIÁVEL?", detail=(
-            f"Não encontrei {names}. Verifique se o nó anterior (ex.: API de autenticação) "
-            "está ligado por uma seta e retorna o token, ou configure a extração no nó."))
+        names = ", ".join(pretty_name(m, ctx) for m in missing)
+        why = ""
+        for nid in ctx.upstream(cfg.get("_source")) if cfg.get("_source") else []:
+            last = state.node_results.get(nid)
+            if last and last.get("status") != "online" and looks_like_auth(ctx.nodes.get(nid)):
+                why = f" O login em '{node_label(ctx.nodes.get(nid))}' falhou: {last.get('label')} – {last.get('detail')}"
+                break
+        return _result("error", "SEM TOKEN" if any(m.endswith("token") for m in missing) else "VARIÁVEL?", detail=(
+            f"Não encontrei {names}.{why or ' Verifique se a API de autenticação está ligada a esta por uma seta e retorna o token (clique nela e use Enviar requisição para ver a resposta).'}"))
     rendered = render(cfg, values)
     result = await run_check(rendered)
     if values:
-        result["detail"] = (result.get("detail") or "") + " · variáveis: " + ", ".join("{{" + k + "}}" for k in values)
+        result["detail"] = (result.get("detail") or "") + " · usando " + ", ".join(pretty_name(k, ctx) for k in values)
 
     # token recusado → descarta o token em cache para o próximo teste refazer o login
     if result.get("code") in (401, 403):
@@ -350,6 +396,29 @@ async def run_http_like(cfg: dict, ctx: Ctx) -> dict:
         if extracted:
             store_vars(target["id"], extracted)
             result["vars"] = extracted
+        elif looks_like_auth(target) or d.get("extract"):
+            result["detail"] = (result.get("detail") or "") + (
+                " · ⚠ Resposta sem token reconhecido. Veja a resposta abaixo e configure"
+                " 'Extrair campo da resposta' no nó (ex.: data.accessToken).")
+    return result
+
+
+async def run_node_request(node: dict, ctx: Ctx) -> dict:
+    """Envia a requisição configurada no nó HTTP (botão 'Enviar requisição')."""
+    cfg = node_request_cfg(node)
+    if not cfg["url"]:
+        result = _result("error", "SEM URL", detail=(
+            "Informe a URL completa no campo URL, no 'Endpoint de health' ou em 'URL da requisição' "
+            "(ex.: https://api.empresa.com/users/login)."))
+    else:
+        try:
+            result = await run_http_like(cfg, ctx)
+        except Exception as exc:  # noqa: BLE001
+            result = _result("error", "ERRO", detail=f"{type(exc).__name__}: {exc}")
+    result["request"] = f"{cfg['method']} {cfg['url']}"
+    result = public_result(result)
+    state.node_results[node["id"]] = result
+    await state.broadcast({"type": "node", "nodeId": node["id"], "result": result})
     return result
 
 
@@ -505,6 +574,15 @@ async def node_run(payload: dict):
     node = payload.get("node") or {}
     ctx.nodes[node.get("id")] = node
     return await run_node(node, ctx)
+
+
+@app.post("/api/node/request")
+async def node_request(payload: dict):
+    """Envia a requisição HTTP configurada em um nó de API e devolve a resposta + token extraído."""
+    ctx = payload_ctx(payload)
+    node = payload.get("node") or {}
+    ctx.nodes[node.get("id")] = node
+    return await run_node_request(node, ctx)
 
 
 @app.post("/api/curl")

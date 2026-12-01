@@ -77,6 +77,35 @@ Os tokens ficam só na memória do servidor, nunca no `diagram.json`.
   desmarque para permitir alterações. A 1ª linha do resultado vira variável (`{{coluna}}`).
 - Para encadear tudo, ligue os nós com setas usando o tipo **executar** e clique em **Executar fluxo**.
 
+## Executar fluxo
+
+O botão **▶ Executar fluxo** percorre o diagrama no sentido das setas e, para cada nó:
+
+1. roda os testes das conexões que chegam nele (ping, TCP, cURL leve, HTTP);
+2. executa o que está configurado **dentro do nó**: a requisição da API (método/body/token), o código Python ou a query PostgreSQL.
+
+No painel de cada nó, *No "Executar fluxo"* permite escolher **Automático**, **Sempre executar** ou **Não executar**.
+A bolinha do nó mostra o pior resultado entre as conexões e a requisição do próprio nó (ex.: login com 401 → amarela).
+
+## Condição (SE) – mostrar imagem ou texto conforme o resultado
+
+Arraste **Condição (SE)** (seção *Lógica*) para a tela, posicione em cima do nó (ex.: um ícone de WhatsApp sobre a API de envio)
+e configure a regra: *nó*, *campo* (código HTTP, status, resposta, resultado), *operador* e *valor*.
+
+| Operador | Exemplo |
+|---|---|
+| igual / diferente | `200`, `200,201`, `2xx`, `4xx` |
+| maior, maior ou igual, menor, menor ou igual | `400` |
+| like / not like | ignora maiúsculas e acentos; `%` e `_` são curingas (`%enviad%`) |
+
+Várias regras podem ser combinadas com **E** ou **OU**. O elemento fica tracejado no modo de edição e
+**só aparece de verdade durante o Executar fluxo, se a regra for verdadeira**.
+
+## Seleção
+
+Arraste no espaço vazio para selecionar vários elementos (ou `Shift`+clique) e mova todos juntos.
+Para mover a tela: `Espaço`+arrastar ou botão direito/do meio do mouse.
+
 ## Estrutura
 
 ```
