@@ -1,0 +1,22 @@
+# Diagrama salvo localmente (contém senhas e tokens reais)
+diagram.json
+
+# Imagens enviadas pela aplicação
+static/uploads/*
+!static/uploads/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Segredos e ambiente
+.env
+.env.*
+
+# Sistema / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,227 @@
+{
+  "nodes": [
+    {
+      "id": "pc",
+      "type": "device",
+      "position": {
+        "x": 0,
+        "y": 150
+      },
+      "data": {
+        "kind": "machine",
+        "label": "Meu PC",
+        "os": "Windows 11",
+        "ip": "127.0.0.1"
+      }
+    },
+    {
+      "id": "dns",
+      "type": "device",
+      "position": {
+        "x": 320,
+        "y": 0
+      },
+      "data": {
+        "kind": "server",
+        "label": "DNS Google",
+        "os": "Outro",
+        "ip": "8.8.8.8",
+        "description": "Teste de ping para a internet"
+      }
+    },
+    {
+      "id": "api",
+      "type": "device",
+      "position": {
+        "x": 320,
+        "y": 150
+      },
+      "data": {
+        "kind": "api",
+        "label": "API Pública",
+        "url": "https://httpbin.org",
+        "healthPath": "/status/200",
+        "style": "REST"
+      }
+    },
+    {
+      "id": "api500",
+      "type": "device",
+      "position": {
+        "x": 320,
+        "y": 300
+      },
+      "data": {
+        "kind": "api",
+        "label": "API com erro",
+        "url": "https://httpbin.org",
+        "healthPath": "/status/500",
+        "style": "REST"
+      }
+    },
+    {
+      "id": "db",
+      "type": "device",
+      "position": {
+        "x": 650,
+        "y": 150
+      },
+      "data": {
+        "kind": "database",
+        "label": "PostgreSQL local",
+        "engine": "PostgreSQL",
+        "host": "127.0.0.1",
+        "port": 5432
+      }
+    },
+    {
+      "id": "dbx",
+      "type": "device",
+      "position": {
+        "x": 650,
+        "y": 300
+      },
+      "data": {
+        "kind": "databricks",
+        "label": "Databricks",
+        "cloud": "Azure",
+        "computeType": "Job cluster",
+        "runtime": "15.4 LTS"
+      }
+    },
+    {
+      "id": "lake",
+      "type": "device",
+      "position": {
+        "x": 950,
+        "y": 300
+      },
+      "data": {
+        "kind": "datalake",
+        "label": "Data Lake Gold",
+        "provider": "ADLS Gen2",
+        "layer": "Gold",
+        "format": "Delta"
+      }
+    },
+    {
+      "id": "py",
+      "type": "device",
+      "position": {
+        "x": 650,
+        "y": 0
+      },
+      "data": {
+        "kind": "language",
+        "label": "ETL Python",
+        "language": "Python",
+        "version": "3.12",
+        "framework": "PySpark"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "pc",
+      "target": "dns",
+      "sourceHandle": "right",
+      "targetHandle": "left",
+      "type": "status",
+      "data": {
+        "label": "Internet",
+        "check": {
+          "interval": 15,
+          "timeout": 3,
+          "method": "GET",
+          "enabled": true,
+          "type": "ping"
+        }
+      }
+    },
+    {
+      "id": "e2",
+      "source": "pc",
+      "target": "api",
+      "sourceHandle": "right",
+      "targetHandle": "left",
+      "type": "status",
+      "data": {
+        "label": "HTTPS",
+        "check": {
+          "interval": 15,
+          "timeout": 3,
+          "method": "GET",
+          "enabled": true,
+          "type": "http"
+        }
+      }
+    },
+    {
+      "id": "e3",
+      "source": "pc",
+      "target": "api500",
+      "sourceHandle": "right",
+      "targetHandle": "left",
+      "type": "status",
+      "data": {
+        "label": "HTTPS",
+        "check": {
+          "interval": 15,
+          "timeout": 3,
+          "method": "GET",
+          "enabled": true,
+          "type": "http"
+        }
+      }
+    },
+    {
+      "id": "e4",
+      "source": "api",
+      "target": "db",
+      "sourceHandle": "right",
+      "targetHandle": "left",
+      "type": "status",
+      "data": {
+        "label": "JDBC",
+        "check": {
+          "interval": 15,
+          "timeout": 3,
+          "method": "GET",
+          "enabled": true,
+          "type": "tcp"
+        }
+      }
+    },
+    {
+      "id": "e5",
+      "source": "dbx",
+      "target": "lake",
+      "sourceHandle": "right",
+      "targetHandle": "left",
+      "type": "status",
+      "data": {
+        "label": "Delta write",
+        "check": {
+          "enabled": false,
+          "type": "none"
+        }
+      }
+    },
+    {
+      "id": "e6",
+      "source": "py",
+      "target": "dbx",
+      "sourceHandle": "bottom",
+      "targetHandle": "top",
+      "type": "status",
+      "data": {
+        "label": "Job",
+        "check": {
+          "enabled": false,
+          "type": "none"
+        }
+      }
+    }
+  ]
+}
