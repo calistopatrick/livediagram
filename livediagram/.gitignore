@@ -1,6 +1,12 @@
 # Diagrama salvo localmente (contém senhas e tokens reais)
 diagram.json
 
+# Login e agendamentos (ficam só nesta máquina)
+users.json
+sessions.json
+schedules.json
+*.tmp
+
 # Imagens enviadas pela aplicação
 static/uploads/*
 !static/uploads/.gitkeep

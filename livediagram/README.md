@@ -20,7 +20,8 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Abra **http://127.0.0.1:8000**. Para ver um exemplo pronto, clique em **Importar** e escolha `exemplo.json`.
+Abra **http://127.0.0.1:8000**. No primeiro acesso a tela de login pede para **criar a primeira conta** — ela vira o
+administrador. As demais contas são criadas por um administrador no menu do usuário (canto da barra superior → *Usuários*). Para ver um exemplo pronto, clique em **Importar** e escolha `exemplo.json`.
 
 > O frontend carrega React e React Flow por CDN (esm.sh / jsdelivr), então o navegador precisa de internet.
 > Não é preciso instalar Node.js.
@@ -114,6 +115,26 @@ Na checagem leve (cURL), um nó sem URL é testado por ping (ou pela porta TCP, 
 - Comentário: botão de balão na barra de ferramentas (ou tecla `C`) e clique onde quer comentar. Dá para responder,
   marcar como resolvido e ocultar todos pelo botão de balão no topo. Os comentários ficam salvos no `diagram.json`.
 
+## Login e contas
+
+- Senhas ficam só como hash (PBKDF2) em `users.json`; sessões em `sessions.json`. Os dois ficam fora do Git.
+- Menu do usuário (avatar na barra superior): *Usuários* (administrador cria/exclui contas), *Alterar senha* e *Sair*.
+- Esqueceu a senha do único administrador? Pare o app, apague o `users.json` e crie a conta de novo.
+
+## Agendador
+
+Botão **Agendador** na barra superior → *Novo agendamento*. Escolha o que executar (o **fluxo inteiro**, igual ao
+▶ Executar fluxo, ou **só um nó**) e quando: *a cada X minutos/horas*, *todo dia às HH:MM* ou *em dias da semana*.
+Cada agendamento mostra a próxima execução, a última (com resumo) e o histórico passo a passo; *Executar agora* roda na hora.
+As execuções acontecem no servidor enquanto o `python app.py` estiver aberto — mesmo com o navegador fechado.
+Os agendamentos ficam em `schedules.json` (fora do Git).
+
+## JavaScript
+
+O nó **JavaScript** (seção Linguagens) executa código com o Node.js instalado na máquina (https://nodejs.org).
+Igual ao Python: `ctx.token`, `ctx.rows`… trazem as variáveis dos nós anteriores e `output = {...}` passa valores adiante.
+Pode usar `await` (ex.: `await fetch(url)`) e `require`.
+
 ## Seleção
 
 Arraste no espaço vazio para selecionar vários elementos (ou `Shift`+clique) e mova todos juntos.
@@ -125,7 +146,10 @@ Para mover a tela: `Espaço`+arrastar ou botão direito/do meio do mouse.
 app.py           FastAPI: salva o diagrama, roda o monitor em segundo plano e envia status por WebSocket
 checks.py        Testes de rede: ping (comando do SO), TCP, HTTP (httpx), checagem leve e geração de cURL
 variables.py     {{variáveis}} entre nós e extração do token da resposta
-runner.py        Execução do código Python e das queries PostgreSQL (pg8000)
+runner.py        Execução do código Python/JavaScript e das queries PostgreSQL (pg8000)
+auth.py          Login: usuários, senhas (hash) e sessões
+scheduler.py     Agendador: cálculo da próxima execução
+static/login.*   Tela de login
 static/
   index.html     Carrega React + React Flow via import map
   app.js         Canvas, barra lateral, painel de propriedades, linhas com status

@@ -5,14 +5,28 @@ import {
   BaseEdge, EdgeLabelRenderer, getBezierPath, getStraightPath, getSmoothStepPath, addEdge, useNodesState, useEdgesState,
   useReactFlow, ConnectionMode, NodeResizer, reconnectEdge, SelectionMode,
 } from '@xyflow/react';
-import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw } from 'lucide-react';
+import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw, Clock, LogOut, Users, Lock, ChevronDown, ChevronRight, CalendarClock } from 'lucide-react';
 import htm from 'htm';
-import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isPostgres, isRunnable } from './catalog.js';
+import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isJavaScript, isCode, isPostgres, isRunnable } from './catalog.js';
 import { boardNodeTypes, createBoardNode, boardMiniColor, BoardTools, PenOverlay } from './board.js';
 
 const html = htm.bind(React.createElement);
+
+// Sessão expirada ou sem login → volta para a tela de login
+const _fetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const r = await _fetch(...args);
+  if (r.status === 401 && !String(args[0]).includes('/api/auth/')) location.href = '/login';
+  return r;
+};
 const StatusCtx = createContext({ results: {}, nodeStatus: {}, selectEdge: () => {} });
-const postJson = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
+// Chamada ao servidor Python. Se ele não responder, explica o que fazer (em vez de "Failed to fetch").
+const postJson = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  .catch(() => { throw new Error('Sem resposta do servidor Python. Veja o terminal onde o "python app.py" está rodando: ele pode ter parado ou mostrado um erro. Rode de novo e recarregue a página.'); })
+  .then(async (r) => {
+    const txt = await r.text();
+    try { return JSON.parse(txt); } catch { throw new Error(`O servidor respondeu ${r.status} sem JSON: ${txt.slice(0, 200)}`); }
+  });
 
 const STATUS_COLORS = {
   online: '#22c55e', warning: '#f59e0b', offline: '#ef4444', error: '#ef4444',
@@ -68,7 +82,7 @@ const looksLikeAuth = (d = {}) => AUTH_RE.test(`${d.label || ''} ${d.url || ''}`
 // Variáveis que um nó disponibiliza para os próximos
 function producedVars(node) {
   const d = node?.data || {};
-  if (isPython(d)) return ['(output do código)'];
+  if (isCode(d)) return ['(output do código)'];
   if (isPostgres(d)) return ['(colunas da 1ª linha)', 'rowcount'];
   if (!HTTP_KINDS.includes(d.kind)) return [];
   const names = (d.extract || []).map((r) => (r.name || '').trim()).filter(Boolean);
@@ -384,8 +398,10 @@ const fmtWhen = (ts) => {
 
 function CommentNode({ id, data, selected }) {
   const { setNodes } = useReactFlow();
+  const { me } = useContext(StatusCtx);
   const [text, setText] = useState('');
   const [author, setAuthor] = useState(() => { try { return localStorage.getItem('ld-author') || ''; } catch { return ''; } });
+  useEffect(() => { if (!author && me?.name) setAuthor(me.name); }, [me?.name]);
   const listRef = useRef(null);
   const msgs = data.messages || [];
   const update = (patch) => setNodes((nds) => nds.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n)));
@@ -393,7 +409,7 @@ function CommentNode({ id, data, selected }) {
   const send = () => {
     const t = text.trim();
     if (!t) return;
-    const a = author.trim() || 'Anônimo';
+    const a = (me?.name || author).trim() || 'Anônimo';
     try { localStorage.setItem('ld-author', a); } catch { /* sem storage */ }
     update({ messages: [...msgs, { author: a, text: t, at: Date.now() }], resolved: false });
     setText('');
@@ -426,7 +442,7 @@ function CommentNode({ id, data, selected }) {
           </div>`)}
         </div>`}
         <div className="ct-new">
-          <input className="ct-author" placeholder="Seu nome" value=${author} onChange=${(e) => setAuthor(e.target.value)} />
+          ${!me && html`<input className="ct-author" placeholder="Seu nome" value=${author} onChange=${(e) => setAuthor(e.target.value)} />`}
           <textarea rows="2" autoFocus=${!msgs.length} placeholder=${msgs.length ? 'Responder…  (Ctrl+Enter envia)' : 'Escreva um comentário…  (Ctrl+Enter envia)'}
             value=${text} onChange=${(e) => setText(e.target.value)}
             onKeyDown=${(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } }} />
@@ -541,7 +557,7 @@ function Sidebar({ onAdd }) {
             </section>`;
         })}
       </div>
-      <div className="sidebar-hint">Arraste os ícones para a tela. Ligue os pontos das bordas para conectar. <b>Arraste no vazio</b> para selecionar vários (ou <kbd>Shift</kbd>+clique). Mover a tela: <kbd>Espaço</kbd>+arrastar ou botão direito. <kbd>Delete</kbd> apaga.</div>
+      
     </aside>`;
 }
 
@@ -745,6 +761,17 @@ print("token recebido:", (token or "")[:12], "...")
 # o que você colocar em output fica disponível
 # para os próximos nós como {{nome}}
 output = {"status": "ok"}`;
+const JS_PLACEHOLDER = `// Variáveis dos nós anteriores ficam em ctx
+// ex.: token da API de autenticação
+const token = ctx.token || "";
+console.log("token recebido:", token.slice(0, 12), "...");
+
+// pode usar await (ex.: fetch)
+// const r = await fetch("https://api.exemplo.com/status");
+
+// o que você colocar em output fica disponível
+// para os próximos nós como {{nome}}
+output = { status: "ok" };`;
 const SQL_PLACEHOLDER = `SELECT id, nome, criado_em
 FROM clientes
 WHERE ativo = true
@@ -778,7 +805,7 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
   const [liveVars, setLiveVars] = useState(null);
   const result = localResult && (!nodeResult || localResult.checked_at >= nodeResult.checked_at) ? localResult : nodeResult;
   const upstream = useMemo(() => upstreamNodes(node.id, nodes, edges), [node.id, nodes, edges]);
-  const python = isPython(d), postgres = isPostgres(d), http = HTTP_KINDS.includes(d.kind);
+  const js = isJavaScript(d), python = isPython(d) || js, postgres = isPostgres(d), http = HTTP_KINDS.includes(d.kind);
   // variáveis disponíveis (o nó mais próximo vence quando o nome se repete)
   const available = [];
   for (const n of upstream) for (const v of producedVars(n)) {
@@ -788,13 +815,13 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
   const runNode = async () => {
     setRunning(true);
     try { setLocalResult(await postJson('/api/node/run', { node, nodes, edges })); }
-    catch (err) { setLocalResult({ status: 'error', label: 'ERRO', detail: String(err), checked_at: Date.now() / 1000 }); }
+    catch (err) { setLocalResult({ status: 'error', label: 'ERRO', detail: err?.message || String(err), checked_at: Date.now() / 1000 }); }
     setRunning(false);
   };
   const sendRequest = async () => {
     setRunning(true);
     try { setLocalResult(await postJson('/api/node/request', { node, nodes, edges })); }
-    catch (err) { setLocalResult({ status: 'error', label: 'ERRO', detail: String(err), checked_at: Date.now() / 1000 }); }
+    catch (err) { setLocalResult({ status: 'error', label: 'ERRO', detail: err?.message || String(err), checked_at: Date.now() / 1000 }); }
     setRunning(false);
     loadVars();
   };
@@ -868,11 +895,13 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
         <//>`}
 
         ${python && html`<${React.Fragment}>
-          <div className="section-title">Código Python</div>
-          <${CodeEditor} value=${d.code} onChange=${set('code')} placeholder=${PY_PLACEHOLDER} onRun=${runNode} rows=${14} />
+          <div className="section-title">Código ${js ? 'JavaScript (Node.js)' : 'Python'}</div>
+          <${CodeEditor} value=${d.code} onChange=${set('code')} placeholder=${js ? JS_PLACEHOLDER : PY_PLACEHOLDER} onRun=${runNode} rows=${14} />
           <div className="hint">
-            <code>ctx</code> traz as variáveis dos nós anteriores${available.length ? html` (${available.map(([v, n], i) => html`<span key=${i}>${i ? ', ' : ''}<code>ctx["${v}"]</code> de ${n}</span>`)})` : ''}. <code>ctx["nodes"]["Nome do nó"]</code> separa por nó.
-            Defina <code>output = {...}</code> para passar valores adiante. Usa o Python e os pacotes do ambiente onde o app roda.
+            <code>ctx</code> traz as variáveis dos nós anteriores${available.length ? html` (${available.map(([v, n], i) => html`<span key=${i}>${i ? ', ' : ''}<code>${js ? `ctx.${v}` : `ctx["${v}"]`}</code> de ${n}</span>`)})` : ''}. <code>ctx${js ? '.rows' : '["rows"]'}</code> traz as linhas de uma query anterior.
+            ${js
+              ? html`Defina <code>output = {...}</code> para passar valores adiante. Pode usar <code>await</code> (ex.: <code>await fetch(url)</code>) e <code>require</code>. Precisa do Node.js instalado.`
+              : html`Defina <code>output = {...}</code> para passar valores adiante. Usa o Python e os pacotes do ambiente onde o app roda.`}
           </div>
           <label>Tempo máximo (s)<${Field} field=${{ type: 'number', placeholder: '30' }} value=${d.codeTimeout} onChange=${set('codeTimeout')} /></label>
         <//>`}
@@ -1009,6 +1038,226 @@ function ConditionPanel({ node, nodes, getLastResult, onChange, onDelete, onDupl
     </div>`;
 }
 
+// ============================================================================
+// Conta: menu do usuário, trocar senha, gerenciar usuários (administrador)
+// ============================================================================
+function Modal({ title, onClose, children }) {
+  useEffect(() => {
+    const onKey = (e) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  return html`<div className="modal-backdrop" onPointerDown=${(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal" role="dialog" aria-label=${title}>
+      <header><b>${title}</b><button className="icon-btn" onClick=${onClose} title="Fechar"><${X} size=${16} /></button></header>
+      <div className="modal-body">${children}</div>
+    </div>
+  </div>`;
+}
+
+const apiSend = async (method, url, body) => {
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `Erro ${r.status}`);
+  return data;
+};
+
+function PasswordModal({ onClose }) {
+  const [f, setF] = useState({ current: '', password: '', confirm: '' });
+  const [msg, setMsg] = useState(null);
+  const save = async (e) => {
+    e.preventDefault();
+    if (f.password !== f.confirm) return setMsg({ err: 'As senhas não conferem.' });
+    try { await apiSend('POST', '/api/auth/password', f); setMsg({ ok: 'Senha alterada.' }); setF({ current: '', password: '', confirm: '' }); }
+    catch (err) { setMsg({ err: err.message }); }
+  };
+  return html`<${Modal} title="Alterar senha" onClose=${onClose}>
+    <form className="modal-form" onSubmit=${save}>
+      <label>Senha atual<input type="password" value=${f.current} onChange=${(e) => setF({ ...f, current: e.target.value })} autoFocus /></label>
+      <label>Nova senha<input type="password" value=${f.password} onChange=${(e) => setF({ ...f, password: e.target.value })} /></label>
+      <label>Confirmar nova senha<input type="password" value=${f.confirm} onChange=${(e) => setF({ ...f, confirm: e.target.value })} /></label>
+      ${msg?.err && html`<div className="hint error">${msg.err}</div>`}
+      ${msg?.ok && html`<div className="hint ok">${msg.ok}</div>`}
+      <button className="btn primary" type="submit">Salvar</button>
+    </form>
+  <//>`;
+}
+
+function UsersModal({ me, onClose }) {
+  const [users, setUsers] = useState([]);
+  const [f, setF] = useState({ name: '', email: '', password: '', admin: false });
+  const [msg, setMsg] = useState(null);
+  const load = () => fetch('/api/auth/users').then((r) => r.json()).then((u) => Array.isArray(u) && setUsers(u));
+  useEffect(() => { load(); }, []);
+  const add = async (e) => {
+    e.preventDefault();
+    try { await apiSend('POST', '/api/auth/users', f); setMsg({ ok: `Conta de ${f.name} criada. Passe o e-mail e a senha para a pessoa.` }); setF({ name: '', email: '', password: '', admin: false }); load(); }
+    catch (err) { setMsg({ err: err.message }); }
+  };
+  const remove = async (u) => {
+    if (!confirm(`Excluir a conta de ${u.name} (${u.email})?`)) return;
+    try { await apiSend('DELETE', `/api/auth/users/${encodeURIComponent(u.email)}`); load(); } catch (err) { setMsg({ err: err.message }); }
+  };
+  return html`<${Modal} title="Usuários" onClose=${onClose}>
+    <div className="user-list">
+      ${users.map((u) => html`<div key=${u.email} className="user-row">
+        <span className="ct-avatar" style=${{ background: avatarColor(u.name) }}>${initials(u.name)}</span>
+        <div className="user-info"><b>${u.name}${u.email === me.email ? ' (você)' : ''}</b><span>${u.email}</span></div>
+        <span className=${'role ' + u.role}>${u.role === 'admin' ? 'admin' : 'usuário'}</span>
+        ${u.email !== me.email && html`<button className="icon-btn" title="Excluir conta" onClick=${() => remove(u)}><${Trash2} size=${14} /></button>`}
+      </div>`)}
+    </div>
+    <form className="modal-form" onSubmit=${add}>
+      <div className="section-title">Nova conta</div>
+      <label>Nome<input value=${f.name} onChange=${(e) => setF({ ...f, name: e.target.value })} /></label>
+      <label>E-mail<input type="email" value=${f.email} onChange=${(e) => setF({ ...f, email: e.target.value })} /></label>
+      <label>Senha inicial<input type="text" value=${f.password} onChange=${(e) => setF({ ...f, password: e.target.value })} placeholder="mínimo 6 caracteres" /></label>
+      <label className="switch"><input type="checkbox" checked=${f.admin} onChange=${(e) => setF({ ...f, admin: e.target.checked })} /><span>Administrador (pode criar e excluir contas)</span></label>
+      ${msg?.err && html`<div className="hint error">${msg.err}</div>`}
+      ${msg?.ok && html`<div className="hint ok">${msg.ok}</div>`}
+      <button className="btn primary" type="submit"><${Plus} size=${14} /> Criar conta</button>
+    </form>
+  <//>`;
+}
+
+function UserMenu({ me, onOpen }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    const close = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    window.addEventListener('pointerdown', close);
+    return () => window.removeEventListener('pointerdown', close);
+  }, []);
+  const logout = async () => { await fetch('/api/auth/logout', { method: 'POST' }); location.href = '/login'; };
+  return html`<div className="user-menu" ref=${ref}>
+    <button className="user-btn" onClick=${() => setOpen(!open)} title=${`${me.name} · ${me.email}`}>
+      <span className="ct-avatar" style=${{ background: avatarColor(me.name) }}>${initials(me.name)}</span><${ChevronDown} size=${13} />
+    </button>
+    ${open && html`<div className="user-drop">
+      <div className="user-head"><b>${me.name}</b><span>${me.email}</span></div>
+      ${me.role === 'admin' && html`<button onClick=${() => { setOpen(false); onOpen('users'); }}><${Users} size=${15} /> Usuários</button>`}
+      <button onClick=${() => { setOpen(false); onOpen('password'); }}><${Lock} size=${15} /> Alterar senha</button>
+      <button onClick=${logout} className="danger"><${LogOut} size=${15} /> Sair</button>
+    </div>`}
+  </div>`;
+}
+
+// ============================================================================
+// Agendador: roda o fluxo (ou um nó) sozinho, no servidor
+// ============================================================================
+const DAY_LABELS = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+const SCHED_STATUS = { online: ['ok', '#16a34a'], warning: ['atenção', '#d97706'], error: ['falha', '#dc2626'], none: ['nada executado', '#64748b'] };
+const fmtTs = (ts) => (ts ? new Date(ts * 1000).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
+
+function ScheduleItem({ s, nodes, onChange, onDelete, onRunNow, startOpen }) {
+  const [open, setOpen] = useState(!!startOpen);
+  const [showHist, setShowHist] = useState(false);
+  const set = (patch) => onChange({ ...s, ...patch });
+  const targets = [['flow', '▶ Fluxo inteiro (igual ao Executar fluxo)'],
+    ...nodes.filter((n) => nodeAction(n) || (n.type === 'device' && (isRunnable(n.data) || HTTP_KINDS.includes(n.data.kind))))
+      .map((n) => [n.id, `Só o nó: ${nodeName(n)}`])];
+  const st = SCHED_STATUS[s.lastStatus];
+  const days = s.days || [];
+  return html`<div className=${'sched-item' + (s.enabled ? '' : ' off')}>
+    <div className="sched-head" onClick=${() => setOpen(!open)}>
+      ${open ? html`<${ChevronDown} size=${15} />` : html`<${ChevronRight} size=${15} />`}
+      <div className="sched-title">
+        <b>${s.name || 'Sem nome'}</b>
+        <span>${s.description || ''}${s.enabled ? '' : ' · pausado'}</span>
+      </div>
+      <label className="toggle" title=${s.enabled ? 'Ativo' : 'Pausado'} onClick=${(e) => e.stopPropagation()}>
+        <input type="checkbox" checked=${!!s.enabled} onChange=${(e) => set({ enabled: e.target.checked })} /><span></span>
+      </label>
+    </div>
+    <div className="sched-meta">
+      ${s.running ? html`<span className="spinner"></span> executando…`
+        : html`<span>Próxima: <b>${s.enabled ? fmtTs(s.nextRun) : '—'}</b></span>`}
+      ${s.lastRun && html`<span className="sched-last" style=${{ color: st?.[1] }}>Última: ${fmtTs(s.lastRun)} · ${s.lastSummary}</span>`}
+    </div>
+    ${open && html`<div className="sched-body">
+      <label>Nome<input value=${s.name || ''} onChange=${(e) => set({ name: e.target.value })} placeholder="ex.: Envio diário HSM" /></label>
+      <label>O que executar<${Select} value=${s.target || 'flow'} options=${targets} onChange=${(v) => set({ target: v })} /></label>
+      <label>Repetir</label>
+      <${Segmented} value=${s.mode || 'interval'} onChange=${(v) => set({ mode: v })} options=${[
+        ['interval', 'A cada X minutos/horas', html`<span className="seg-text">A cada</span>`],
+        ['daily', 'Todo dia num horário', html`<span className="seg-text">Todo dia</span>`],
+        ['weekly', 'Em dias da semana', html`<span className="seg-text">Dias da semana</span>`]]} />
+      ${(s.mode || 'interval') === 'interval' ? html`<div className="row">
+          <label>A cada<input type="number" min="1" value=${s.every ?? 15} onChange=${(e) => set({ every: e.target.value })} /></label>
+          <label>Unidade<${Select} value=${s.unit || 'min'} options=${[['min', 'minutos'], ['h', 'horas']]} onChange=${(v) => set({ unit: v })} /></label>
+        </div>`
+        : html`<${React.Fragment}>
+          ${s.mode === 'weekly' && html`<div className="day-chips">
+            ${DAY_LABELS.map((dl, i) => html`<button key=${i} type="button" className=${'day-chip' + (days.includes(i) ? ' on' : '')}
+              onClick=${() => set({ days: days.includes(i) ? days.filter((d) => d !== i) : [...days, i].sort() })}>${dl}</button>`)}
+          </div>`}
+          <label>Horário<input type="time" value=${s.time || '08:00'} onChange=${(e) => set({ time: e.target.value })} /></label>
+        <//>`}
+      <div className="row sched-actions">
+        <button className="btn" onClick=${onRunNow} disabled=${s.running}><${Play} size=${14} /> Executar agora</button>
+        <button className="btn danger" onClick=${onDelete}><${Trash2} size=${14} /> Excluir</button>
+      </div>
+      ${(s.history || []).length > 0 && html`<button type="button" className="link-btn" onClick=${() => setShowHist(!showHist)}>
+        ${showHist ? 'Ocultar histórico' : `Ver histórico (${s.history.length})`}</button>`}
+      ${showHist && html`<div className="sched-hist">
+        ${s.history.map((h, i) => html`<details key=${i}>
+          <summary><span className="dot" style=${{ background: SCHED_STATUS[h.status]?.[1] }}></span>
+            ${fmtTs(h.at)} · ${h.summary}${h.manual ? ' · manual' : ''} · ${h.duration}s</summary>
+          ${h.steps.map((x, j) => html`<div key=${j} className="hist-step" title=${x.detail}>
+            <span className="dot" style=${{ background: STATUS_COLORS[x.status] || '#94a3b8' }}></span><b>${x.name}</b> <span>${x.label}</span></div>`)}
+        </details>`)}
+      </div>`}
+    </div>`}
+  </div>`;
+}
+
+function SchedulePanel({ nodes, tick, onClose }) {
+  const [items, setItems] = useState(null);
+  const [newId, setNewId] = useState(null);
+  const saveTimer = useRef(null);
+  const merge = (server) => setItems((cur) => {
+    if (!cur) return server;
+    // mantém o que está sendo editado; atualiza só o que vem do servidor
+    return cur.map((c) => {
+      const sv = server.find((x) => x.id === c.id);
+      return sv ? { ...c, ...Object.fromEntries(['lastRun', 'lastStatus', 'lastSummary', 'nextRun', 'running', 'history', 'description'].map((k) => [k, sv[k]])) } : c;
+    });
+  });
+  useEffect(() => { fetch('/api/schedules').then((r) => r.json()).then(merge); }, [tick]);
+  const persist = (next) => {
+    setItems(next);
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => apiSend('PUT', '/api/schedules', next).then(merge).catch((e) => alert(e.message)), 500);
+  };
+  const add = () => {
+    const id = uid('s');
+    setNewId(id);
+    persist([...(items || []), { id, name: 'Novo agendamento', enabled: true, target: 'flow', mode: 'daily', time: '08:00', days: [0, 1, 2, 3, 4], every: 15, unit: 'min' }]);
+  };
+  const runNow = async (s) => {
+    clearTimeout(saveTimer.current);
+    await apiSend('PUT', '/api/schedules', items).then(merge);
+    await apiSend('POST', `/api/schedules/${s.id}/run`).catch((e) => alert(e.message));
+  };
+  return html`<div className="panel">
+    <header>
+      <div className="panel-icon" style=${{ background: '#0ea5e9' }}><${CalendarClock} size=${18} color="white" /></div>
+      <div><div className="panel-kind">Agendador</div><div className="panel-title">Tarefas automáticas</div></div>
+      <button className="icon-btn" onClick=${onClose} title="Fechar"><${X} size=${16} /></button>
+    </header>
+    <div className="panel-body">
+      <div className="sched-note"><${Clock} size=${14} /><span>Roda no servidor enquanto o <code>python app.py</code> estiver aberto, mesmo com o navegador fechado. Usa o diagrama salvo.</span></div>
+      ${items === null ? html`<div className="hint">Carregando…</div>`
+        : items.length === 0 ? html`<div className="hint">Nenhum agendamento ainda.</div>`
+        : items.map((s) => html`<${ScheduleItem} key=${s.id} s=${s} nodes=${nodes} startOpen=${s.id === newId}
+            onChange=${(ns) => persist(items.map((x) => (x.id === s.id ? ns : x)))}
+            onDelete=${() => confirm(`Excluir "${s.name}"?`) && persist(items.filter((x) => x.id !== s.id))}
+            onRunNow=${() => runNow(s)} />`)}
+      <button className="btn" onClick=${add}><${Plus} size=${14} /> Novo agendamento</button>
+    </div>
+  </div>`;
+}
+
 const CHECK_TYPES = [
   ['none', 'Sem teste'],
   ['ping', 'Ping (ICMP)'],
@@ -1142,7 +1391,7 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
             <${CurlBox} edge=${edge} nodes=${nodes} edges=${edges} />
           <//>`}
         ${type === 'run' && html`<div className="hint">
-          ${runnable ? html`Executa o ${isPython(td) ? 'código Python' : 'query'} de <b>${nodeName(target)}</b>. Configure no próprio nó (clique nele).`
+          ${runnable ? html`Executa o ${isPython(td) ? 'código Python' : isJavaScript(td) ? 'código JavaScript' : 'query'} de <b>${nodeName(target)}</b>. Configure no próprio nó (clique nele).`
             : html`O destino não é um nó Python ou PostgreSQL.`}
           ${check.enabled ? html` <b>Atenção:</b> com teste contínuo ele roda a cada ${check.interval || 60}s.` : ''}</div>`}
         ${type !== 'none' && html`<${React.Fragment}>
@@ -1181,7 +1430,7 @@ function nodeAction(n) {
   if (n?.type !== 'device') return null;
   const d = n.data || {};
   if (d.runInFlow === false) return null;
-  if (isPython(d)) return (d.code || '').trim() ? 'run' : null;
+  if (isCode(d)) return (d.code || '').trim() ? 'run' : null;
   if (isPostgres(d)) return (d.query || '').trim() ? 'run' : null;
   if (!HTTP_KINDS.includes(d.kind)) return null;
   const r = d.request || {};
@@ -1288,6 +1537,15 @@ function Flow() {
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
   const [results, setResults] = useState({});
   const [nodeResults, setNodeResults] = useState({});
+  const [me, setMe] = useState(null);
+  const [modal, setModal] = useState(null);          // 'users' | 'password'
+  const [showSched, setShowSched] = useState(false);
+  const [schedTick, setSchedTick] = useState(0);
+  const [schedCount, setSchedCount] = useState(0);
+  useEffect(() => { fetch('/api/auth/me').then((r) => r.json()).then((u) => u?.email && setMe(u)).catch(() => {}); }, []);
+  useEffect(() => {
+    fetch('/api/schedules').then((r) => r.json()).then((l) => Array.isArray(l) && setSchedCount(l.filter((x) => x.enabled).length)).catch(() => {});
+  }, [schedTick, showSched]);
   const [selected, setSelected] = useState(null); // {type:'node'|'edge', id}
   const [loaded, setLoaded] = useState(false);
   const [wsOnline, setWsOnline] = useState(false);
@@ -1334,9 +1592,14 @@ function Flow() {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'snapshot') { setResults(msg.results || {}); setNodeResults(msg.nodeResults || {}); }
         if (msg.type === 'node') setNodeResults((r) => ({ ...r, [msg.nodeId]: msg.result }));
+        if (msg.type === 'schedules') setSchedTick((t) => t + 1);
         if (msg.type === 'status') setResults((r) => ({ ...r, [msg.edgeId]: msg.result }));
       };
-      ws.onclose = () => { setWsOnline(false); clearInterval(keepAlive); if (!closed) retry = setTimeout(connect, 2000); };
+      ws.onclose = (ev) => {
+        setWsOnline(false); clearInterval(keepAlive);
+        if (ev.code === 4401) { location.href = '/login'; return; }
+        if (!closed) retry = setTimeout(connect, 2000);
+      };
     };
     connect();
     return () => { closed = true; clearTimeout(retry); clearInterval(keepAlive); ws && ws.close(); };
@@ -1411,7 +1674,7 @@ function Flow() {
           result = await postJson(step.action === 'request' ? '/api/node/request' : '/api/node/run', { node, nodes, edges });
         }
       } catch (err) {
-        result = { status: 'error', label: 'ERRO', detail: String(err) };
+        result = { status: 'error', label: 'ERRO', detail: err?.message || String(err) };
       }
       update((s) => (s.index === i ? { ...s, state: 'done', result } : s));
     }
@@ -1747,7 +2010,7 @@ function Flow() {
   const selEdge = selected?.type === 'edge' ? edges.find((e) => e.id === selected.id) : null;
 
   return html`
-    <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes }}>
+    <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes, me }}>
       <div className="layout">
         <${Sidebar} onAdd=${addAtCenter} />
         <main className=${'canvas tool-' + tool.split(':')[0] + (showComments ? '' : ' hide-comments')} ref=${wrapper}>
@@ -1793,14 +2056,18 @@ function Flow() {
               <button className="btn run" onClick=${runFlow} disabled=${!!run} title="Executa todas as conexões do fluxo, na ordem das setas">
                 <${Play} size=${14} fill="currentColor" /> Executar fluxo</button>
               <div className="sep"></div>
+              <button className=${'btn' + (showSched ? ' active-btn' : '')} title="Agendador: executar o fluxo automaticamente"
+                onClick=${() => { setSelected(null); setShowSched(!showSched); }}>
+                <${CalendarClock} size=${14} /><span className="btn-label"> Agendador</span>${schedCount > 0 ? html` <span className="count">${schedCount}</span>` : ''}</button>
               <button className=${'btn' + (showComments ? '' : ' off')} onClick=${() => setShowComments(!showComments)}
                 title=${showComments ? 'Ocultar comentários' : 'Mostrar comentários'}>
                 <${MessageCircle} size=${14} /> ${openComments > 0 ? openComments : ''} ${showComments ? '' : '(ocultos)'}</button>
               <div className="sep"></div>
-              <button className="btn" onClick=${exportJson}><${Download} size=${14} /> Exportar</button>
-              <button className="btn" onClick=${() => fileInput.current.click()}><${Upload} size=${14} /> Importar</button>
-              <button className="btn" onClick=${clearAll}><${Trash2} size=${14} /> Limpar</button>
+              <button className="btn" onClick=${exportJson} title="Exportar"><${Download} size=${14} /><span className="btn-label"> Exportar</span></button>
+              <button className="btn" onClick=${() => fileInput.current.click()} title="Importar"><${Upload} size=${14} /><span className="btn-label"> Importar</span></button>
+              <button className="btn" onClick=${clearAll} title="Limpar"><${Trash2} size=${14} /><span className="btn-label"> Limpar</span></button>
               <input type="file" accept=".json" ref=${fileInput} style=${{ display: 'none' }} onChange=${importJson} />
+              ${me && html`<div className="sep"></div><${UserMenu} me=${me} onOpen=${setModal} />`}
             <//>
             ${run && html`<${Panel} position="top-right">
               <${RunPanel} run=${run} edges=${edges} nodes=${nodes} onOk=${finishRun}
@@ -1815,6 +2082,9 @@ function Flow() {
               <//>`}
           <//>
         </main>
+        ${showSched && !selected && html`<${SchedulePanel} nodes=${nodes} tick=${schedTick} onClose=${() => setShowSched(false)} />`}
+        ${modal === 'users' && me && html`<${UsersModal} me=${me} onClose=${() => setModal(null)} />`}
+        ${modal === 'password' && html`<${PasswordModal} onClose=${() => setModal(null)} />`}
         ${selNode?.type === 'condition' && html`<${ConditionPanel} key=${selNode.id} node=${selNode} nodes=${nodes}
             getLastResult=${lastResultFor} onChange=${(p) => updateNode(selNode.id, p)}
             onDelete=${() => deleteNode(selNode.id)} onDuplicate=${() => duplicateNode(selNode)} onClose=${() => setSelected(null)} />`}

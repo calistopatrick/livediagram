@@ -213,7 +213,7 @@ export const SIDEBAR = [
     { kind: 'database', label: 'Redis', defaults: { engine: 'Redis', port: 6379 } },
     { kind: 'datalake' }, { kind: 'databricks' }, { kind: 'warehouse' }, { kind: 'pipeline' }, { kind: 'storage' },
   ] },
-  { title: 'Linguagens', items: ['Python', 'Java', 'Node.js', 'TypeScript', 'Go', 'C#', 'Scala', 'SQL', 'Rust']
+  { title: 'Linguagens', items: ['Python', 'JavaScript', 'Java', 'Node.js', 'TypeScript', 'Go', 'C#', 'Scala', 'SQL', 'Rust']
       .map((lang) => ({ kind: 'language', label: lang, defaults: { language: lang } }))
       .concat([{ kind: 'script' }]) },
   { title: 'Lógica', items: [{ kind: 'condition' }] },
@@ -228,11 +228,13 @@ export function colorFor(kind, data = {}) {
 // Nós que executam algo: Python (código) e PostgreSQL (query)
 export const isPython = (d = {}) => ['language', 'script'].includes(d.kind) && (d.language || '').toLowerCase().startsWith('python');
 export const isPostgres = (d = {}) => d.kind === 'database' && ['postgresql', 'postgres'].includes((d.engine || '').toLowerCase());
-export const isRunnable = (d) => isPython(d) || isPostgres(d);
+export const isJavaScript = (d = {}) => ['language', 'script'].includes(d.kind) && ['javascript', 'node.js', 'nodejs', 'node', 'js'].includes((d.language || '').trim().toLowerCase());
+export const isCode = (d) => isPython(d) || isJavaScript(d);
+export const isRunnable = (d) => isCode(d) || isPostgres(d);
 
 // Sugere o tipo de teste ao conectar, conforme o destino
 export function suggestCheck(kind, data = {}) {
-  if (['language', 'script'].includes(kind) && (data.language || '').toLowerCase().startsWith('python')) return 'run';
+  if (isCode({ ...data, kind })) return 'run';
   if (['api', 'web', 'service', 'function', 'databricks', 'warehouse', 'kubernetes', 'pipeline'].includes(kind)) return 'http';
   if (['database', 'queue'].includes(kind)) return 'tcp';
   return 'ping';

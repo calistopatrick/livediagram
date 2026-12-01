@@ -18,12 +18,16 @@ from pathlib import Path
 import uvicorn
 import uuid
 
+from datetime import datetime
+
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+import scheduler
+from auth import COOKIE, Auth
 from checks import _result, build_curl, run_check
-from runner import run_postgres, run_python
+from runner import run_javascript, run_postgres, run_python
 from variables import env_value, extract_from_http, mask, render, split_name, template_names
 
 BASE_DIR = Path(__file__).parent
@@ -102,8 +106,14 @@ def is_postgres(node: dict | None) -> bool:
     return d.get("kind") == "database" and (d.get("engine") or "").lower() in ("postgresql", "postgres")
 
 
+def is_javascript(node: dict | None) -> bool:
+    d = ndata(node)
+    return d.get("kind") in ("language", "script") and (d.get("language") or "").strip().lower() in (
+        "javascript", "node.js", "nodejs", "node", "js")
+
+
 def is_runnable(node: dict | None) -> bool:
-    return is_python(node) or is_postgres(node)
+    return is_python(node) or is_javascript(node) or is_postgres(node)
 
 
 def node_label(node: dict | None) -> str:
@@ -453,7 +463,7 @@ async def run_node(node: dict, ctx: Ctx) -> dict:
     """Executa o código Python ou a query PostgreSQL de um nó."""
     d = ndata(node)
     nid = node["id"]
-    if is_python(node):
+    if is_python(node) or is_javascript(node):
         # garante tokens/variáveis atualizados dos nós anteriores
         merged, by_node = {}, {}
         for up_id in reversed(ctx.upstream(nid)[1:]):          # mais distante → mais próximo
@@ -466,7 +476,8 @@ async def run_node(node: dict, ctx: Ctx) -> dict:
                 merged.update(cur)
                 by_node[node_label(up)] = cur
         merged["nodes"] = by_node
-        result = await run_python(d.get("code") or "", merged, float(d.get("codeTimeout") or 30))
+        runner = run_javascript if is_javascript(node) else run_python
+        result = await runner(d.get("code") or "", merged, float(d.get("codeTimeout") or 30))
     elif is_postgres(node):
         cfg = {"host": d.get("host") or d.get("ip"), "port": d.get("port") or 5432, "database": d.get("dbName"),
                "user": d.get("dbUser"), "password": d.get("dbPassword"), "query": d.get("query") or "",
@@ -478,7 +489,7 @@ async def run_node(node: dict, ctx: Ctx) -> dict:
         else:
             result = await run_postgres(render(cfg, values))
     else:
-        result = _result("error", "NÃO EXECUTÁVEL", detail="Somente nós Python e PostgreSQL podem ser executados.")
+        result = _result("error", "NÃO EXECUTÁVEL", detail="Somente nós Python, JavaScript e PostgreSQL podem ser executados.")
 
     if result.get("status") == "online":
         store_vars(nid, result.get("vars") or {})
@@ -516,15 +527,344 @@ async def monitor_loop() -> None:
         await asyncio.sleep(1)
 
 
+# --------------------------------------------------------------------------- #
+# Execução do fluxo no servidor (usada pelo Agendador) – mesma ordem do botão
+# "Executar fluxo": segue as setas; em cada nó, primeiro os testes das conexões
+# que chegam nele e depois a ação do próprio nó (requisição / código / query).
+# --------------------------------------------------------------------------- #
+def node_action(node: dict | None) -> str | None:
+    if (node or {}).get("type") != "device":
+        return None
+    d = ndata(node)
+    if d.get("runInFlow") is False:
+        return None
+    if is_python(node) or is_javascript(node):
+        return "run" if (d.get("code") or "").strip() else None
+    if is_postgres(node):
+        return "run" if (d.get("query") or "").strip() else None
+    if d.get("kind") not in HTTP_KINDS:
+        return None
+    r = d.get("request") or {}
+    has_url = bool(node_url(d, for_request=True))
+    if d.get("runInFlow") is True:
+        return "request" if has_url else None
+    configured = (r.get("url") or (r.get("method") and r.get("method") != "GET")
+                  or (r.get("bodyType") or "none") != "none" or (r.get("auth") or {}).get("type", "none") != "none"
+                  or any((h.get("key") or "").strip() for h in r.get("headers") or []))
+    return "request" if configured and has_url else None
+
+
+def execution_plan(nodes: list, edges: list) -> list[dict]:
+    dev = [n for n in nodes if n.get("type") == "device"]
+    ids = {n["id"] for n in dev}
+    links = [e for e in edges if e.get("source") in ids and e.get("target") in ids]
+    pos = {n["id"]: (n.get("position") or {}) for n in dev}
+    key = lambda i: ((pos.get(i) or {}).get("x", 0), (pos.get(i) or {}).get("y", 0))  # noqa: E731
+    indeg = {i: 0 for i in ids}
+    for e in links:
+        indeg[e["target"]] += 1
+    queue = sorted([i for i in ids if not indeg[i]], key=key)
+    order, seen = [], set()
+    while queue:
+        i = queue.pop(0)
+        if i in seen:
+            continue
+        seen.add(i)
+        order.append(i)
+        for e in sorted([e for e in links if e["source"] == i], key=lambda e: key(e["target"])):
+            indeg[e["target"]] -= 1
+            if indeg[e["target"]] == 0:
+                queue.append(e["target"])
+    order += sorted([i for i in ids if i not in seen], key=key)
+    has_test = lambda e: ((e.get("data") or {}).get("check") or {}).get("type") not in (None, "", "none")  # noqa: E731
+    by_id = {n["id"]: n for n in dev}
+    plan = []
+    for i in order:
+        ins = sorted([e for e in links if e["target"] == i and has_test(e)], key=lambda e: key(e["source"]))
+        plan += [{"kind": "edge", "id": e["id"]} for e in ins]
+        act = node_action(by_id[i])
+        covered = any((e["data"]["check"]["type"] == "http" and act == "request")
+                      or (e["data"]["check"]["type"] == "run" and act == "run") for e in ins)
+        if act and not covered:
+            plan.append({"kind": "node", "id": i, "action": act})
+    return plan
+
+
+async def run_flow(target: str = "flow") -> dict:
+    """Executa o fluxo inteiro (ou só um nó) com o diagrama salvo. Devolve o resumo da execução."""
+    ctx = Ctx.from_state()
+    nodes, edges = state.diagram.get("nodes", []), state.diagram.get("edges", [])
+    if target and target != "flow":
+        node = ctx.nodes.get(target)
+        act = node_action(node) or ("run" if is_runnable(node) else "request" if ndata(node).get("kind") in HTTP_KINDS else None)
+        plan = [{"kind": "node", "id": target, "action": act}] if node and act else []
+    else:
+        plan = execution_plan(nodes, edges)
+    edges_by_id = {e["id"]: e for e in edges}
+    steps, start = [], time.time()
+    for st in plan:
+        try:
+            if st["kind"] == "edge":
+                edge = edges_by_id[st["id"]]
+                res = await execute_edge_check(edge["id"], build_check_config(edge, ctx.nodes, force=True), ctx)
+                e_src, e_tgt = ctx.nodes.get(edge["source"]), ctx.nodes.get(edge["target"])
+                name = f"{(edge['data']['check']['type'] or '').upper()} {node_label(e_src)} → {node_label(e_tgt)}"
+            else:
+                node = ctx.nodes[st["id"]]
+                res = await (run_node_request(node, ctx) if st["action"] == "request" else run_node(node, ctx))
+                name = f"{'REQUISIÇÃO' if st['action'] == 'request' else 'EXECUTAR'} {node_label(node)}"
+        except Exception as exc:  # noqa: BLE001
+            res, name = _result("error", "ERRO", detail=f"{type(exc).__name__}: {exc}"), st["id"]
+        steps.append({"name": name, "status": res.get("status"), "label": res.get("label"), "detail": (res.get("detail") or "")[:300]})
+    counts = {k: sum(1 for x in steps if x["status"] == k) for k in ("online", "warning")}
+    fail = len(steps) - counts["online"] - counts["warning"]
+    status = "none" if not steps else "error" if fail else "warning" if counts["warning"] else "online"
+    summary = (f"{counts['online']} ok" + (f" · {counts['warning']} atenção" if counts["warning"] else "")
+               + (f" · {fail} falha(s)" if fail else "")) if steps else "nada para executar"
+    return {"at": start, "duration": round(time.time() - start, 2), "status": status, "summary": summary, "steps": steps}
+
+
+# --------------------------------------------------------------------------- #
+# Agendador
+# --------------------------------------------------------------------------- #
+class Schedules:
+    def __init__(self) -> None:
+        self.items: list[dict] = []
+        self.history: dict[str, list[dict]] = {}   # id → últimas execuções (memória)
+        self.running: set[str] = set()
+
+    def load(self) -> None:
+        self.items = scheduler.load()
+        now = datetime.now()
+        for s in self.items:
+            self.schedule_next(s, now)
+
+    def schedule_next(self, s: dict, after: datetime) -> None:
+        nxt = scheduler.next_run(s, after) if s.get("enabled") else None
+        s["nextRun"] = nxt.timestamp() if nxt else None
+
+    def public(self) -> list[dict]:
+        return [{**s, "description": scheduler.describe(s), "running": s["id"] in self.running,
+                 "history": self.history.get(s["id"], [])[:15]} for s in self.items]
+
+    async def run(self, s: dict, manual: bool = False) -> None:
+        if s["id"] in self.running:
+            return
+        self.running.add(s["id"])
+        await state.broadcast({"type": "schedules"})
+        try:
+            res = await run_flow(s.get("target") or "flow")
+        except Exception as exc:  # noqa: BLE001
+            res = {"at": time.time(), "duration": 0, "status": "error", "summary": f"erro: {exc}", "steps": []}
+        finally:
+            self.running.discard(s["id"])
+        res["manual"] = manual
+        self.history.setdefault(s["id"], []).insert(0, res)
+        self.history[s["id"]] = self.history[s["id"]][:30]
+        s.update(lastRun=res["at"], lastStatus=res["status"], lastSummary=res["summary"])
+        scheduler.save([{k: v for k, v in x.items() if k != "nextRun"} for x in self.items])
+        print(f"[agendador] {s.get('name') or s['id']}: {res['summary']} ({res['duration']}s)")
+        await state.broadcast({"type": "schedules"})
+
+
+schedules = Schedules()
+
+
+async def scheduler_loop() -> None:
+    while True:
+        try:
+            now = datetime.now()
+            for s in list(schedules.items):
+                nxt = s.get("nextRun")
+                if s.get("enabled") and nxt and now.timestamp() >= nxt and s["id"] not in schedules.running:
+                    schedules.schedule_next(s, now)                  # já calcula a próxima
+                    asyncio.create_task(schedules.run(s))
+        except Exception as exc:  # noqa: BLE001
+            print("scheduler_loop:", exc)
+        await asyncio.sleep(5)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     state.load()
-    task = asyncio.create_task(monitor_loop())
+    schedules.load()
+    tasks = [asyncio.create_task(monitor_loop()), asyncio.create_task(scheduler_loop())]
     yield
-    task.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 app = FastAPI(title="Live Diagram", lifespan=lifespan)
+auth = Auth()
+
+# --------------------------------------------------------------------------- #
+# Login: tudo exige sessão, menos a própria tela de login
+# --------------------------------------------------------------------------- #
+PUBLIC_PATHS = {"/login", "/api/auth/state", "/api/auth/login", "/api/auth/signup", "/favicon.ico"}
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    path = request.url.path
+    if path in PUBLIC_PATHS or path.startswith("/static/login"):
+        return await call_next(request)
+    user = auth.user_for(request.cookies.get(COOKIE))
+    if not user:
+        if path.startswith("/api/"):
+            return JSONResponse({"error": "Faça login novamente."}, status_code=401)
+        return RedirectResponse("/login", status_code=303)
+    request.state.user = user
+    return await call_next(request)
+
+
+def set_session_cookie(resp: JSONResponse, email: str, remember: bool) -> None:
+    token, ttl = auth.new_session(email, remember)
+    resp.set_cookie(COOKIE, token, max_age=ttl if remember else None, httponly=True, samesite="lax", path="/")
+
+
+@app.get("/login")
+async def login_page(request: Request):
+    if auth.user_for(request.cookies.get(COOKIE)):
+        return RedirectResponse("/", status_code=303)
+    return FileResponse(STATIC_DIR / "login.html")
+
+
+@app.get("/api/auth/state")
+async def auth_state(request: Request):
+    return {"hasUsers": auth.has_users(), "user": auth.user_for(request.cookies.get(COOKIE))}
+
+
+@app.post("/api/auth/login")
+async def auth_login(payload: dict):
+    try:
+        u = auth.check_password(payload.get("email"), payload.get("password"))
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=429)
+    if not u:
+        await asyncio.sleep(0.6)
+        return JSONResponse({"error": "E-mail ou senha incorretos."}, status_code=401)
+    resp = JSONResponse({"ok": True, "user": auth.public(u)})
+    set_session_cookie(resp, u["email"], bool(payload.get("remember")))
+    return resp
+
+
+@app.post("/api/auth/signup")
+async def auth_signup(payload: dict):
+    """Cria a PRIMEIRA conta (administrador). Depois disso, novas contas são criadas por um administrador."""
+    if auth.has_users():
+        return JSONResponse({"error": "Peça a um administrador para criar a sua conta."}, status_code=403)
+    name, email, pw = payload.get("name", ""), payload.get("email", ""), payload.get("password", "")
+    err = auth.validate(name, email, pw)
+    if err:
+        return JSONResponse({"error": err}, status_code=400)
+    user = auth.create_user(name, email, pw, role="admin")
+    resp = JSONResponse({"ok": True, "user": user})
+    set_session_cookie(resp, user["email"], True)
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    auth.end_session(request.cookies.get(COOKIE))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    return request.state.user
+
+
+@app.post("/api/auth/password")
+async def auth_password(request: Request, payload: dict):
+    me = request.state.user
+    try:
+        ok = auth.check_password(me["email"], payload.get("current"))
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=429)
+    if not ok:
+        return JSONResponse({"error": "Senha atual incorreta."}, status_code=400)
+    if len(payload.get("password") or "") < 6:
+        return JSONResponse({"error": "A nova senha precisa ter pelo menos 6 caracteres."}, status_code=400)
+    auth.set_password(me["email"], payload["password"])
+    return {"ok": True}
+
+
+def _require_admin(request: Request):
+    if request.state.user.get("role") != "admin":
+        return JSONResponse({"error": "Somente administradores."}, status_code=403)
+    return None
+
+
+@app.get("/api/auth/users")
+async def auth_users(request: Request):
+    return _require_admin(request) or auth.list_users()
+
+
+@app.post("/api/auth/users")
+async def auth_add_user(request: Request, payload: dict):
+    denied = _require_admin(request)
+    if denied:
+        return denied
+    name, email, pw = payload.get("name", ""), payload.get("email", ""), payload.get("password", "")
+    err = auth.validate(name, email, pw)
+    if err:
+        return JSONResponse({"error": err}, status_code=400)
+    try:
+        return auth.create_user(name, email, pw, role="admin" if payload.get("admin") else "user")
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.delete("/api/auth/users/{email}")
+async def auth_del_user(request: Request, email: str):
+    denied = _require_admin(request)
+    if denied:
+        return denied
+    if email.lower() == request.state.user["email"]:
+        return JSONResponse({"error": "Você não pode excluir a própria conta."}, status_code=400)
+    auth.delete_user(email.lower())
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- #
+# Agendador – API
+# --------------------------------------------------------------------------- #
+@app.get("/api/schedules")
+async def get_schedules():
+    return schedules.public()
+
+
+@app.put("/api/schedules")
+async def put_schedules(items: list[dict]):
+    now = datetime.now()
+    old = {s["id"]: s for s in schedules.items}
+    clean = []
+    for it in items:
+        if not it.get("id"):
+            continue
+        keep = {k: v for k, v in it.items() if k not in ("description", "running", "history", "nextRun")}
+        prev = old.get(it["id"], {})
+        for k in ("lastRun", "lastStatus", "lastSummary"):       # o resultado é do servidor
+            keep[k] = prev.get(k)
+        rule = lambda x: json.dumps({k: x.get(k) for k in ("enabled", "mode", "every", "unit", "time", "days")}, sort_keys=True)  # noqa: E731
+        keep["nextRun"] = prev.get("nextRun") if prev and rule(prev) == rule(keep) else None
+        if keep["nextRun"] is None:
+            schedules.schedule_next(keep, now)
+        clean.append(keep)
+    schedules.items = clean
+    scheduler.save([{k: v for k, v in x.items() if k != "nextRun"} for x in clean])
+    return schedules.public()
+
+
+@app.post("/api/schedules/{sid}/run")
+async def run_schedule_now(sid: str):
+    s = next((x for x in schedules.items if x["id"] == sid), None)
+    if not s:
+        return JSONResponse({"error": "Agendamento não encontrado (salve antes de executar)."}, status_code=404)
+    asyncio.create_task(schedules.run(s, manual=True))
+    return {"ok": True}
 
 
 # --------------------------------------------------------------------------- #
@@ -576,7 +916,12 @@ async def node_run(payload: dict):
     ctx = payload_ctx(payload)
     node = payload.get("node") or {}
     ctx.nodes[node.get("id")] = node
-    return await run_node(node, ctx)
+    try:
+        return await run_node(node, ctx)
+    except Exception as exc:  # noqa: BLE001 – sempre devolve uma resposta ao navegador
+        import traceback
+        traceback.print_exc()
+        return _result("error", "ERRO", detail=f"Erro no servidor: {type(exc).__name__}: {exc}")
 
 
 @app.post("/api/node/request")
@@ -650,6 +995,9 @@ async def set_monitor(payload: dict):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    if not auth.user_for(ws.cookies.get(COOKIE)):
+        await ws.close(code=4401)
+        return
     await ws.accept()
     state.clients.add(ws)
     await ws.send_json({"type": "snapshot", "results": state.results, "nodeResults": state.node_results})
