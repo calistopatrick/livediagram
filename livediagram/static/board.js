@@ -4,7 +4,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Handle, Position, NodeResizer, NodeToolbar, useReactFlow } from '@xyflow/react';
 import {
   MousePointer2, Frame, StickyNote, Type, Shapes, Pencil, Image as ImageIcon,
-  Trash2, Copy, Bold, AlignLeft, AlignCenter, AlignRight, MessageCircle, Undo2, Redo2 } from 'lucide-react';
+  Trash2, Copy, Bold, AlignLeft, AlignCenter, AlignRight, MessageCircle, Undo2, Redo2, Wrench } from 'lucide-react';
 import htm from 'htm';
 
 const html = htm.bind(React.createElement);
@@ -291,7 +291,7 @@ export function boardMiniColor(n) {
 // ---------------------------------------------------------------------------
 // Barra de ferramentas vertical (lado esquerdo do canvas)
 // ---------------------------------------------------------------------------
-export function BoardTools({ tool, setTool, pen, setPen, onImage, onUndo, onRedo, canUndo, canRedo }) {
+export function BoardTools({ tool, setTool, pen, setPen, onImage, onUndo, onRedo, canUndo, canRedo, toolsOpen, onTools }) {
   const [menu, setMenu] = useState(null); // 'shape' | 'pen' | null
   const isShape = tool.startsWith('shape');
   const Btn = ({ id, icon, title, onClick, active }) => html`
@@ -313,6 +313,8 @@ export function BoardTools({ tool, setTool, pen, setPen, onImage, onUndo, onRedo
               onClick=${() => { setTool('shape:' + k); setMenu(null); }}><${ShapeIcon} shape=${k} /></button>`)}
         </div>`}
       </div>
+      <${Btn} id="tools" title="Ferramentas — infraestrutura, APIs, webhook, dados, linguagens, agendador…"
+        icon=${html`<${Wrench} size=${18} />`} active=${!!toolsOpen} onClick=${() => { setMenu(null); onTools(); }} />
       <div className="bt-wrap">
         <${Btn} id="pen" title="Caneta (P)" icon=${html`<${Pencil} size=${18} />`}
           onClick=${() => { setTool('pen'); setMenu(menu === 'pen' ? null : 'pen'); }} />

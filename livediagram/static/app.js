@@ -3,12 +3,15 @@ import { createRoot } from 'react-dom/client';
 import {
   ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Panel, Handle, Position,
   BaseEdge, EdgeLabelRenderer, getBezierPath, getStraightPath, getSmoothStepPath, addEdge, useNodesState, useEdgesState,
-  useReactFlow, ConnectionMode, NodeResizer, reconnectEdge, SelectionMode,
+  useReactFlow, ConnectionMode, NodeResizer, reconnectEdge, SelectionMode, BackgroundVariant, useViewport,
 } from '@xyflow/react';
-import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw, Clock, LogOut, Users, Lock, ChevronDown, ChevronRight, CalendarClock } from 'lucide-react';
+import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw, Clock, ChevronDown, ChevronRight, CalendarClock, Menu, MoreVertical, Minus, Maximize, Map as MapIcon, Pencil, Home, RadioTower, Link2 } from 'lucide-react';
 import htm from 'htm';
-import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isJavaScript, isCode, isPostgres, isRunnable } from './catalog.js';
+import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isJavaScript, isCode, isPostgres, isRunnable, TRIGGER_KINDS } from './catalog.js';
+
+const BOARD_ID = decodeURIComponent(location.pathname.split('/')[2] || '');
 import { boardNodeTypes, createBoardNode, boardMiniColor, BoardTools, PenOverlay } from './board.js';
+import { initials, avatarColor, Modal, apiSend, PasswordModal, UsersModal, UserMenu } from './account.js';
 
 const html = htm.bind(React.createElement);
 
@@ -37,6 +40,7 @@ const STATUS_TEXT = {
   pending: 'Testando…', idle: 'Sem monitoramento', running: 'Executando…',
 };
 
+const newToken = () => Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) => 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 56]).join('');
 const uid = (p) => `${p}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 // Ícone do tipo; para linguagens mostra a sigla (Py, JS, Go...)
 function KindIcon({ kind, data, size }) {
@@ -94,12 +98,14 @@ function producedVars(node) {
 // Nó (ícone no diagrama)
 // ============================================================================
 function DeviceNode({ id, data, selected }) {
-  const { nodeStatus, nodeRun } = useContext(StatusCtx);
+  const { nodeStatus, nodeRun, triggers } = useContext(StatusCtx);
   const step = nodeRun?.[id];
   const def = KINDS[data.kind] || KINDS.server;
+  const trig = data.kind === 'schedule' ? triggers?.[id] : null;
   const color = colorFor(data.kind, data);
   const status = nodeStatus[id];
-  const subtitle = def.subtitle ? def.subtitle(data) : '';
+  const subtitle = trig ? (data.enabled ? `${trig.description} · próx. ${fmtTs(trig.nextRun)}` : `pausado · ${trig.description}`)
+    : def.subtitle ? def.subtitle(data) : '';
 
   return html`
     <div className=${'device-node' + (selected ? ' selected' : '') + (data.resizable ? ' sized' : '')} style=${{ '--accent': color }}>
@@ -384,12 +390,6 @@ function ConditionNode({ data, selected }) {
 // ============================================================================
 // Comentário (estilo Miro): alfinete no quadro com conversa, responder e resolver
 // ============================================================================
-const initials = (name) => (name || '?').trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '?';
-const avatarColor = (name) => {
-  const colors = ['#6366f1', '#0ea5e9', '#14b8a6', '#f97316', '#ec4899', '#8b5cf6', '#22c55e', '#eab308'];
-  let h = 0; for (const c of name || '') h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return colors[h % colors.length];
-};
 const fmtWhen = (ts) => {
   const d = new Date(ts), now = new Date();
   const time = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
@@ -514,27 +514,28 @@ function EdgeStyleEditor({ value, onChange, monitored }) {
 // ============================================================================
 // Barra lateral (arrastar e soltar)
 // ============================================================================
-function Sidebar({ onAdd }) {
+function ToolsFlyout({ onAdd, onClose }) {
   const [q, setQ] = useState('');
   const query = q.trim().toLowerCase();
-
+  const inputRef = useRef(null);
+  useEffect(() => { inputRef.current?.focus(); }, []);
   const onDragStart = (e, item) => {
     e.dataTransfer.setData('application/livediagram', JSON.stringify(item));
     e.dataTransfer.effectAllowed = 'move';
   };
-
   return html`
-    <aside className="sidebar">
-      <div className="brand"><${Activity} size=${20} /> Live Diagram</div>
+    <aside className="tools-flyout nodrag nopan nowheel">
+      <div className="tf-head"><b>Ferramentas</b>
+        <button className="icon-btn" onClick=${onClose} title="Fechar (Esc)"><${X} size=${16} /></button></div>
       <label className="search">
         <${Search} size=${15} />
-        <input placeholder="Buscar componente…" value=${q} onInput=${(e) => setQ(e.target.value)} />
+        <input ref=${inputRef} placeholder="Buscar componente…" value=${q} onInput=${(e) => setQ(e.target.value)} />
       </label>
       <div className="palette">
         ${SIDEBAR.map((group) => {
           const items = group.items.filter((it) => {
             const name = (it.label || KINDS[it.kind].name).toLowerCase();
-            return !query || name.includes(query) || KINDS[it.kind].name.toLowerCase().includes(query);
+            return !query || name.includes(query) || KINDS[it.kind].name.toLowerCase().includes(query) || group.title.toLowerCase().includes(query);
           });
           if (!items.length) return null;
           return html`
@@ -557,8 +558,62 @@ function Sidebar({ onAdd }) {
             </section>`;
         })}
       </div>
-      
     </aside>`;
+}
+
+// ============================================================================
+// Cartões flutuantes do quadro (estilo Miro): nome do quadro e zoom
+// ============================================================================
+function BoardHeader({ board, onRename, onAction }) {
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(board?.name || '');
+  const [menu, setMenu] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => { setName(board?.name || ''); }, [board?.name]);
+  useEffect(() => {
+    const close = (e) => { if (ref.current && !ref.current.contains(e.target)) setMenu(false); };
+    window.addEventListener('pointerdown', close);
+    return () => window.removeEventListener('pointerdown', close);
+  }, []);
+  const commit = () => { setEditing(false); if (name.trim() && name.trim() !== board?.name) onRename(name.trim()); else setName(board?.name || ''); };
+  const item = (id, icon, label, danger) => html`<button className=${danger ? 'danger' : ''} onClick=${() => { setMenu(false); onAction(id); }}>${icon} ${label}</button>`;
+  return html`<div className="board-card" ref=${ref}>
+    <a className="bc-btn" href="/" title="Voltar para o início"><${Menu} size=${18} /></a>
+    <a className="bc-logo" href="/" title="Live Diagram">
+      <span className="logo-mark"><${Activity} size=${15} color="white" strokeWidth=${2.6} /></span>
+    </a>
+    <span className="bc-sep"></span>
+    <span className="bc-board-icon" style=${{ background: board?.color || '#4f46e5' }}></span>
+    ${editing
+      ? html`<input className="bc-name-input" autoFocus value=${name} onChange=${(e) => setName(e.target.value)}
+          onBlur=${commit} onKeyDown=${(e) => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') { setName(board?.name || ''); setEditing(false); } }} />`
+      : html`<span className="bc-name" title="Clique para renomear" onClick=${() => setEditing(true)}>${board?.name || 'Carregando…'}</span>`}
+    <button className="bc-btn" title="Mais opções" onClick=${() => setMenu(!menu)}><${MoreVertical} size=${18} /></button>
+    ${menu && html`<div className="bc-menu">
+      ${item('rename', html`<${Pencil} size=${15} />`, 'Renomear')}
+      ${item('duplicate', html`<${Copy} size=${15} />`, 'Duplicar quadro')}
+      <span className="menu-sep"></span>
+      ${item('export', html`<${Download} size=${15} />`, 'Exportar (.json)')}
+      ${item('import', html`<${Upload} size=${15} />`, 'Importar (.json)')}
+      ${item('clear', html`<${Trash2} size=${15} />`, 'Limpar quadro')}
+      <span className="menu-sep"></span>
+      ${item('home', html`<${Home} size=${15} />`, 'Voltar para o início')}
+      ${item('delete', html`<${Trash2} size=${15} />`, 'Excluir quadro', true)}
+    </div>`}
+  </div>`;
+}
+
+function ZoomBar({ showMap, setShowMap }) {
+  const { zoomIn, zoomOut, fitView } = useReactFlow();
+  const { zoom } = useViewport();
+  return html`<div className="zoom-card">
+    <button className=${'zc-btn' + (showMap ? ' on' : '')} title=${showMap ? 'Ocultar minimapa' : 'Mostrar minimapa'} onClick=${() => setShowMap(!showMap)}><${MapIcon} size=${17} /></button>
+    <button className="zc-btn" title="Ajustar à tela" onClick=${() => fitView({ padding: 0.15, duration: 300 })}><${Maximize} size=${17} /></button>
+    <span className="zc-sep"></span>
+    <button className="zc-btn" title="Diminuir zoom" onClick=${() => zoomOut({ duration: 150 })}><${Minus} size=${17} /></button>
+    <span className="zc-val">${Math.round(zoom * 100)}%</span>
+    <button className="zc-btn" title="Aumentar zoom" onClick=${() => zoomIn({ duration: 150 })}><${Plus} size=${17} /></button>
+  </div>`;
 }
 
 // ============================================================================
@@ -796,7 +851,100 @@ function HttpResult({ result }) {
   </div>`;
 }
 
-function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDelete, onDuplicate, onClose }) {
+// ============================================================================
+// Gatilhos: Webhook (chamada externa) e Agendador (horário)
+// ============================================================================
+const DAY_LABELS = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+const FLOW_STATUS = { online: '#16a34a', warning: '#d97706', error: '#dc2626', none: '#64748b' };
+const fmtTs = (ts) => (ts ? new Date(ts * 1000).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
+const TRIGGER_TARGETS = [['downstream', 'Executar os nós ligados depois dele'], ['flow', 'Executar o quadro inteiro']];
+
+function FlowHistory({ history }) {
+  const [open, setOpen] = useState(false);
+  if (!history?.length) return null;
+  return html`<${React.Fragment}>
+    <button type="button" className="link-btn" onClick=${() => setOpen(!open)}>${open ? 'Ocultar histórico' : `Ver histórico (${history.length})`}</button>
+    ${open && html`<div className="sched-hist">
+      ${history.map((h, i) => html`<details key=${i}>
+        <summary><span className="dot" style=${{ background: FLOW_STATUS[h.status] }}></span>${fmtTs(h.at)} · ${h.summary} · ${h.duration}s</summary>
+        ${h.steps.map((x, j) => html`<div key=${j} className="hist-step" title=${x.detail}>
+          <span className="dot" style=${{ background: STATUS_COLORS[x.status] || '#94a3b8' }}></span><b>${x.name}</b> <span>${x.label}</span></div>`)}
+      </details>`)}
+    </div>`}
+  <//>`;
+}
+
+function ScheduleSection({ node, set, trigger, onRunNow, running }) {
+  const d = node.data;
+  const days = d.days || [];
+  return html`<${React.Fragment}>
+    <div className="section-title">Agendamento</div>
+    <label className="switch"><input type="checkbox" checked=${!!d.enabled} onChange=${(e) => set('enabled')(e.target.checked)} />
+      <span><b>${d.enabled ? 'Ativo' : 'Pausado'}</b> — ${d.enabled ? 'vai disparar sozinho' : 'ligue para começar a disparar'}</span></label>
+    <label>Repetir</label>
+    <${Segmented} value=${d.mode || 'weekly'} onChange=${set('mode')} options=${[
+      ['interval', 'A cada X minutos/horas', html`<span className="seg-text">A cada</span>`],
+      ['daily', 'Todo dia num horário', html`<span className="seg-text">Todo dia</span>`],
+      ['weekly', 'Em dias da semana', html`<span className="seg-text">Dias da semana</span>`]]} />
+    ${(d.mode || 'weekly') === 'interval' ? html`<div className="row">
+        <label>A cada<input type="number" min="1" value=${d.every ?? 15} onChange=${(e) => set('every')(e.target.value)} /></label>
+        <label>Unidade<${Select} value=${d.unit || 'min'} options=${[['min', 'minutos'], ['h', 'horas']]} onChange=${set('unit')} /></label>
+      </div>`
+      : html`<${React.Fragment}>
+        ${(d.mode || 'weekly') === 'weekly' && html`<div className="day-chips">
+          ${DAY_LABELS.map((dl, i) => html`<button key=${i} type="button" className=${'day-chip' + (days.includes(i) ? ' on' : '')}
+            onClick=${() => set('days')(days.includes(i) ? days.filter((x) => x !== i) : [...days, i].sort())}>${dl}</button>`)}
+        </div>`}
+        <label>Horário<input type="time" value=${d.time || '08:00'} onChange=${(e) => set('time')(e.target.value)} /></label>
+      <//>`}
+    <label>Ao disparar<${Select} value=${d.target || 'downstream'} options=${TRIGGER_TARGETS} onChange=${set('target')} /></label>
+    <div className="trigger-box">
+      <div><span>Regra</span><b>${trigger?.description || '—'}</b></div>
+      <div><span>Próxima execução</span><b>${d.enabled ? fmtTs(trigger?.nextRun) : 'pausado'}</b></div>
+    </div>
+    <button className="btn primary" onClick=${onRunNow} disabled=${running}>
+      ${running ? html`<span className="spinner"></span> Executando…` : html`<${Play} size=${14} /> Executar agora`}</button>
+    <div className="sched-note"><${Clock} size=${14} /><span>Roda no servidor enquanto o <code>python app.py</code> estiver aberto, mesmo com o navegador fechado.
+      Ligue este nó com uma seta ao primeiro passo do fluxo.</span></div>
+    <${FlowHistory} history=${trigger?.history} />
+  <//>`;
+}
+
+function WebhookSection({ node, set, result, onTest, testing }) {
+  const d = node.data;
+  const url = `${location.origin}/hook/${d.hookToken || ''}`;
+  const [copied, setCopied] = useState('');
+  const copy = (txt, what) => { navigator.clipboard?.writeText(txt); setCopied(what); setTimeout(() => setCopied(''), 1500); };
+  const curl = `curl -X POST "${url}" -H "Content-Type: application/json" -d '{"cliente": "MedSenior", "protocolo": "123"}'`;
+  return html`<${React.Fragment}>
+    <div className="section-title">Webhook</div>
+    <label className="switch"><input type="checkbox" checked=${d.enabled !== false} onChange=${(e) => set('enabled')(e.target.checked)} />
+      <span><b>${d.enabled !== false ? 'Ativo' : 'Desativado'}</b> — ${d.enabled !== false ? 'aceitando chamadas' : 'chamadas são recusadas'}</span></label>
+    <label>URL do webhook
+      <div className="copy-row"><input readOnly value=${url} onFocus=${(e) => e.target.select()} />
+        <button type="button" className="btn" onClick=${() => copy(url, 'url')}>${copied === 'url' ? 'Copiado!' : html`<${Copy} size=${14} />`}</button></div></label>
+    <div className="hint">Aceita GET, POST, PUT e PATCH. Não precisa de login: o código no fim da URL funciona como senha.
+      <button type="button" className="link-btn" onClick=${() => confirm('Gerar uma URL nova? A atual para de funcionar.') && set('hookToken')(newToken())}>Gerar nova URL</button></div>
+    <label>Ao receber<${Select} value=${d.onReceive || 'downstream'} onChange=${set('onReceive')}
+      options=${[...TRIGGER_TARGETS, ['none', 'Só guardar os dados (não executar)']]} /></label>
+    <label className="switch"><input type="checkbox" checked=${!!d.waitResult} onChange=${(e) => set('waitResult')(e.target.checked)} />
+      <span>Responder só depois de executar (devolve o resultado do fluxo)</span></label>
+    <div className="hint">Os dados recebidos viram variáveis: campos do JSON (<code>{{cliente}}</code>), <code>{{body}}</code> e <code>{{query}}</code>.
+      No Python/JavaScript: <code>ctx["body"]</code>, <code>ctx["cliente"]</code>.</div>
+    <label>Exemplo de chamada
+      <pre className="out curl">${curl}</pre></label>
+    <div className="row">
+      <button type="button" className="btn" onClick=${() => copy(curl, 'curl')}><${Terminal} size=${14} /> ${copied === 'curl' ? 'Copiado!' : 'Copiar cURL'}</button>
+      <button type="button" className="btn primary" onClick=${onTest} disabled=${testing}>${testing ? 'Enviando…' : html`<${Play} size=${14} /> Testar webhook`}</button>
+    </div>
+    <div className="sched-note warn"><${RadioTower} size=${14} /><span>Esta URL usa o endereço deste computador (<code>${location.host}</code>).
+      Para receber chamadas de outros computadores ou da internet, o app precisa estar acessível na rede
+      (host <code>0.0.0.0</code> no <code>app.py</code>) ou publicado por um túnel (ex.: ngrok, Cloudflare Tunnel).</span></div>
+    ${result && html`<div className="section-title">Última chamada recebida</div><${HttpResult} result=${result} />`}
+  <//>`;
+}
+
+function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChange, onResizable, onDelete, onDuplicate, onClose }) {
   const def = KINDS[node.data.kind];
   const d = node.data;
   const set = (key) => (val) => onChange({ [key]: val });
@@ -806,6 +954,20 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
   const result = localResult && (!nodeResult || localResult.checked_at >= nodeResult.checked_at) ? localResult : nodeResult;
   const upstream = useMemo(() => upstreamNodes(node.id, nodes, edges), [node.id, nodes, edges]);
   const js = isJavaScript(d), python = isPython(d) || js, postgres = isPostgres(d), http = HTTP_KINDS.includes(d.kind);
+  const isHook = d.kind === 'webhook', isSched = d.kind === 'schedule';
+  const runTrigger = async () => {
+    setRunning(true);
+    try { await apiSend('POST', `/api/triggers/${node.id}/run`); } catch (err) { alert(err.message); }
+    setTimeout(() => { setRunning(false); onTrigTick?.(); }, 800);
+  };
+  const testHook = async () => {
+    setRunning(true);
+    try {
+      await _fetch(`/hook/${d.hookToken}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ teste: true, origem: 'Live Diagram', enviadoEm: new Date().toISOString() }) });
+    } catch (err) { alert(err.message); }
+    setRunning(false);
+  };
   // variáveis disponíveis (o nó mais próximo vence quando o nome se repete)
   const available = [];
   for (const n of upstream) for (const v of producedVars(n)) {
@@ -848,6 +1010,9 @@ function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDe
         <label>Nome<${Field} field=${{ key: 'label' }} value=${d.label} onChange=${set('label')} /></label>
         ${def.fields.map((f) => html`<label key=${f.key}>${f.label}<${Field} field=${f} value=${d[f.key]} onChange=${set(f.key)} /></label>`)}
         <label>Descrição<${Field} field=${{ type: 'textarea', placeholder: 'O que este componente faz…' }} value=${d.description} onChange=${set('description')} /></label>
+
+        ${isSched && html`<${ScheduleSection} node=${node} set=${set} trigger=${trigger} onRunNow=${runTrigger} running=${running || trigger?.running} />`}
+        ${isHook && html`<${WebhookSection} node=${node} set=${set} result=${nodeResult} onTest=${testHook} testing=${running} />`}
 
         ${(http || python || postgres) && html`<div className="flow-toggle">
           <label>No "Executar fluxo"
@@ -1036,226 +1201,6 @@ function ConditionPanel({ node, nodes, getLastResult, onChange, onDelete, onDupl
         <button className="btn danger" onClick=${onDelete}><${Trash2} size=${14} /> Excluir</button>
       </footer>
     </div>`;
-}
-
-// ============================================================================
-// Conta: menu do usuário, trocar senha, gerenciar usuários (administrador)
-// ============================================================================
-function Modal({ title, onClose, children }) {
-  useEffect(() => {
-    const onKey = (e) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-  return html`<div className="modal-backdrop" onPointerDown=${(e) => e.target === e.currentTarget && onClose()}>
-    <div className="modal" role="dialog" aria-label=${title}>
-      <header><b>${title}</b><button className="icon-btn" onClick=${onClose} title="Fechar"><${X} size=${16} /></button></header>
-      <div className="modal-body">${children}</div>
-    </div>
-  </div>`;
-}
-
-const apiSend = async (method, url, body) => {
-  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || `Erro ${r.status}`);
-  return data;
-};
-
-function PasswordModal({ onClose }) {
-  const [f, setF] = useState({ current: '', password: '', confirm: '' });
-  const [msg, setMsg] = useState(null);
-  const save = async (e) => {
-    e.preventDefault();
-    if (f.password !== f.confirm) return setMsg({ err: 'As senhas não conferem.' });
-    try { await apiSend('POST', '/api/auth/password', f); setMsg({ ok: 'Senha alterada.' }); setF({ current: '', password: '', confirm: '' }); }
-    catch (err) { setMsg({ err: err.message }); }
-  };
-  return html`<${Modal} title="Alterar senha" onClose=${onClose}>
-    <form className="modal-form" onSubmit=${save}>
-      <label>Senha atual<input type="password" value=${f.current} onChange=${(e) => setF({ ...f, current: e.target.value })} autoFocus /></label>
-      <label>Nova senha<input type="password" value=${f.password} onChange=${(e) => setF({ ...f, password: e.target.value })} /></label>
-      <label>Confirmar nova senha<input type="password" value=${f.confirm} onChange=${(e) => setF({ ...f, confirm: e.target.value })} /></label>
-      ${msg?.err && html`<div className="hint error">${msg.err}</div>`}
-      ${msg?.ok && html`<div className="hint ok">${msg.ok}</div>`}
-      <button className="btn primary" type="submit">Salvar</button>
-    </form>
-  <//>`;
-}
-
-function UsersModal({ me, onClose }) {
-  const [users, setUsers] = useState([]);
-  const [f, setF] = useState({ name: '', email: '', password: '', admin: false });
-  const [msg, setMsg] = useState(null);
-  const load = () => fetch('/api/auth/users').then((r) => r.json()).then((u) => Array.isArray(u) && setUsers(u));
-  useEffect(() => { load(); }, []);
-  const add = async (e) => {
-    e.preventDefault();
-    try { await apiSend('POST', '/api/auth/users', f); setMsg({ ok: `Conta de ${f.name} criada. Passe o e-mail e a senha para a pessoa.` }); setF({ name: '', email: '', password: '', admin: false }); load(); }
-    catch (err) { setMsg({ err: err.message }); }
-  };
-  const remove = async (u) => {
-    if (!confirm(`Excluir a conta de ${u.name} (${u.email})?`)) return;
-    try { await apiSend('DELETE', `/api/auth/users/${encodeURIComponent(u.email)}`); load(); } catch (err) { setMsg({ err: err.message }); }
-  };
-  return html`<${Modal} title="Usuários" onClose=${onClose}>
-    <div className="user-list">
-      ${users.map((u) => html`<div key=${u.email} className="user-row">
-        <span className="ct-avatar" style=${{ background: avatarColor(u.name) }}>${initials(u.name)}</span>
-        <div className="user-info"><b>${u.name}${u.email === me.email ? ' (você)' : ''}</b><span>${u.email}</span></div>
-        <span className=${'role ' + u.role}>${u.role === 'admin' ? 'admin' : 'usuário'}</span>
-        ${u.email !== me.email && html`<button className="icon-btn" title="Excluir conta" onClick=${() => remove(u)}><${Trash2} size=${14} /></button>`}
-      </div>`)}
-    </div>
-    <form className="modal-form" onSubmit=${add}>
-      <div className="section-title">Nova conta</div>
-      <label>Nome<input value=${f.name} onChange=${(e) => setF({ ...f, name: e.target.value })} /></label>
-      <label>E-mail<input type="email" value=${f.email} onChange=${(e) => setF({ ...f, email: e.target.value })} /></label>
-      <label>Senha inicial<input type="text" value=${f.password} onChange=${(e) => setF({ ...f, password: e.target.value })} placeholder="mínimo 6 caracteres" /></label>
-      <label className="switch"><input type="checkbox" checked=${f.admin} onChange=${(e) => setF({ ...f, admin: e.target.checked })} /><span>Administrador (pode criar e excluir contas)</span></label>
-      ${msg?.err && html`<div className="hint error">${msg.err}</div>`}
-      ${msg?.ok && html`<div className="hint ok">${msg.ok}</div>`}
-      <button className="btn primary" type="submit"><${Plus} size=${14} /> Criar conta</button>
-    </form>
-  <//>`;
-}
-
-function UserMenu({ me, onOpen }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef(null);
-  useEffect(() => {
-    const close = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
-    window.addEventListener('pointerdown', close);
-    return () => window.removeEventListener('pointerdown', close);
-  }, []);
-  const logout = async () => { await fetch('/api/auth/logout', { method: 'POST' }); location.href = '/login'; };
-  return html`<div className="user-menu" ref=${ref}>
-    <button className="user-btn" onClick=${() => setOpen(!open)} title=${`${me.name} · ${me.email}`}>
-      <span className="ct-avatar" style=${{ background: avatarColor(me.name) }}>${initials(me.name)}</span><${ChevronDown} size=${13} />
-    </button>
-    ${open && html`<div className="user-drop">
-      <div className="user-head"><b>${me.name}</b><span>${me.email}</span></div>
-      ${me.role === 'admin' && html`<button onClick=${() => { setOpen(false); onOpen('users'); }}><${Users} size=${15} /> Usuários</button>`}
-      <button onClick=${() => { setOpen(false); onOpen('password'); }}><${Lock} size=${15} /> Alterar senha</button>
-      <button onClick=${logout} className="danger"><${LogOut} size=${15} /> Sair</button>
-    </div>`}
-  </div>`;
-}
-
-// ============================================================================
-// Agendador: roda o fluxo (ou um nó) sozinho, no servidor
-// ============================================================================
-const DAY_LABELS = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
-const SCHED_STATUS = { online: ['ok', '#16a34a'], warning: ['atenção', '#d97706'], error: ['falha', '#dc2626'], none: ['nada executado', '#64748b'] };
-const fmtTs = (ts) => (ts ? new Date(ts * 1000).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
-
-function ScheduleItem({ s, nodes, onChange, onDelete, onRunNow, startOpen }) {
-  const [open, setOpen] = useState(!!startOpen);
-  const [showHist, setShowHist] = useState(false);
-  const set = (patch) => onChange({ ...s, ...patch });
-  const targets = [['flow', '▶ Fluxo inteiro (igual ao Executar fluxo)'],
-    ...nodes.filter((n) => nodeAction(n) || (n.type === 'device' && (isRunnable(n.data) || HTTP_KINDS.includes(n.data.kind))))
-      .map((n) => [n.id, `Só o nó: ${nodeName(n)}`])];
-  const st = SCHED_STATUS[s.lastStatus];
-  const days = s.days || [];
-  return html`<div className=${'sched-item' + (s.enabled ? '' : ' off')}>
-    <div className="sched-head" onClick=${() => setOpen(!open)}>
-      ${open ? html`<${ChevronDown} size=${15} />` : html`<${ChevronRight} size=${15} />`}
-      <div className="sched-title">
-        <b>${s.name || 'Sem nome'}</b>
-        <span>${s.description || ''}${s.enabled ? '' : ' · pausado'}</span>
-      </div>
-      <label className="toggle" title=${s.enabled ? 'Ativo' : 'Pausado'} onClick=${(e) => e.stopPropagation()}>
-        <input type="checkbox" checked=${!!s.enabled} onChange=${(e) => set({ enabled: e.target.checked })} /><span></span>
-      </label>
-    </div>
-    <div className="sched-meta">
-      ${s.running ? html`<span className="spinner"></span> executando…`
-        : html`<span>Próxima: <b>${s.enabled ? fmtTs(s.nextRun) : '—'}</b></span>`}
-      ${s.lastRun && html`<span className="sched-last" style=${{ color: st?.[1] }}>Última: ${fmtTs(s.lastRun)} · ${s.lastSummary}</span>`}
-    </div>
-    ${open && html`<div className="sched-body">
-      <label>Nome<input value=${s.name || ''} onChange=${(e) => set({ name: e.target.value })} placeholder="ex.: Envio diário HSM" /></label>
-      <label>O que executar<${Select} value=${s.target || 'flow'} options=${targets} onChange=${(v) => set({ target: v })} /></label>
-      <label>Repetir</label>
-      <${Segmented} value=${s.mode || 'interval'} onChange=${(v) => set({ mode: v })} options=${[
-        ['interval', 'A cada X minutos/horas', html`<span className="seg-text">A cada</span>`],
-        ['daily', 'Todo dia num horário', html`<span className="seg-text">Todo dia</span>`],
-        ['weekly', 'Em dias da semana', html`<span className="seg-text">Dias da semana</span>`]]} />
-      ${(s.mode || 'interval') === 'interval' ? html`<div className="row">
-          <label>A cada<input type="number" min="1" value=${s.every ?? 15} onChange=${(e) => set({ every: e.target.value })} /></label>
-          <label>Unidade<${Select} value=${s.unit || 'min'} options=${[['min', 'minutos'], ['h', 'horas']]} onChange=${(v) => set({ unit: v })} /></label>
-        </div>`
-        : html`<${React.Fragment}>
-          ${s.mode === 'weekly' && html`<div className="day-chips">
-            ${DAY_LABELS.map((dl, i) => html`<button key=${i} type="button" className=${'day-chip' + (days.includes(i) ? ' on' : '')}
-              onClick=${() => set({ days: days.includes(i) ? days.filter((d) => d !== i) : [...days, i].sort() })}>${dl}</button>`)}
-          </div>`}
-          <label>Horário<input type="time" value=${s.time || '08:00'} onChange=${(e) => set({ time: e.target.value })} /></label>
-        <//>`}
-      <div className="row sched-actions">
-        <button className="btn" onClick=${onRunNow} disabled=${s.running}><${Play} size=${14} /> Executar agora</button>
-        <button className="btn danger" onClick=${onDelete}><${Trash2} size=${14} /> Excluir</button>
-      </div>
-      ${(s.history || []).length > 0 && html`<button type="button" className="link-btn" onClick=${() => setShowHist(!showHist)}>
-        ${showHist ? 'Ocultar histórico' : `Ver histórico (${s.history.length})`}</button>`}
-      ${showHist && html`<div className="sched-hist">
-        ${s.history.map((h, i) => html`<details key=${i}>
-          <summary><span className="dot" style=${{ background: SCHED_STATUS[h.status]?.[1] }}></span>
-            ${fmtTs(h.at)} · ${h.summary}${h.manual ? ' · manual' : ''} · ${h.duration}s</summary>
-          ${h.steps.map((x, j) => html`<div key=${j} className="hist-step" title=${x.detail}>
-            <span className="dot" style=${{ background: STATUS_COLORS[x.status] || '#94a3b8' }}></span><b>${x.name}</b> <span>${x.label}</span></div>`)}
-        </details>`)}
-      </div>`}
-    </div>`}
-  </div>`;
-}
-
-function SchedulePanel({ nodes, tick, onClose }) {
-  const [items, setItems] = useState(null);
-  const [newId, setNewId] = useState(null);
-  const saveTimer = useRef(null);
-  const merge = (server) => setItems((cur) => {
-    if (!cur) return server;
-    // mantém o que está sendo editado; atualiza só o que vem do servidor
-    return cur.map((c) => {
-      const sv = server.find((x) => x.id === c.id);
-      return sv ? { ...c, ...Object.fromEntries(['lastRun', 'lastStatus', 'lastSummary', 'nextRun', 'running', 'history', 'description'].map((k) => [k, sv[k]])) } : c;
-    });
-  });
-  useEffect(() => { fetch('/api/schedules').then((r) => r.json()).then(merge); }, [tick]);
-  const persist = (next) => {
-    setItems(next);
-    clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => apiSend('PUT', '/api/schedules', next).then(merge).catch((e) => alert(e.message)), 500);
-  };
-  const add = () => {
-    const id = uid('s');
-    setNewId(id);
-    persist([...(items || []), { id, name: 'Novo agendamento', enabled: true, target: 'flow', mode: 'daily', time: '08:00', days: [0, 1, 2, 3, 4], every: 15, unit: 'min' }]);
-  };
-  const runNow = async (s) => {
-    clearTimeout(saveTimer.current);
-    await apiSend('PUT', '/api/schedules', items).then(merge);
-    await apiSend('POST', `/api/schedules/${s.id}/run`).catch((e) => alert(e.message));
-  };
-  return html`<div className="panel">
-    <header>
-      <div className="panel-icon" style=${{ background: '#0ea5e9' }}><${CalendarClock} size=${18} color="white" /></div>
-      <div><div className="panel-kind">Agendador</div><div className="panel-title">Tarefas automáticas</div></div>
-      <button className="icon-btn" onClick=${onClose} title="Fechar"><${X} size=${16} /></button>
-    </header>
-    <div className="panel-body">
-      <div className="sched-note"><${Clock} size=${14} /><span>Roda no servidor enquanto o <code>python app.py</code> estiver aberto, mesmo com o navegador fechado. Usa o diagrama salvo.</span></div>
-      ${items === null ? html`<div className="hint">Carregando…</div>`
-        : items.length === 0 ? html`<div className="hint">Nenhum agendamento ainda.</div>`
-        : items.map((s) => html`<${ScheduleItem} key=${s.id} s=${s} nodes=${nodes} startOpen=${s.id === newId}
-            onChange=${(ns) => persist(items.map((x) => (x.id === s.id ? ns : x)))}
-            onDelete=${() => confirm(`Excluir "${s.name}"?`) && persist(items.filter((x) => x.id !== s.id))}
-            onRunNow=${() => runNow(s)} />`)}
-      <button className="btn" onClick=${add}><${Plus} size=${14} /> Novo agendamento</button>
-    </div>
-  </div>`;
 }
 
 const CHECK_TYPES = [
@@ -1539,13 +1484,15 @@ function Flow() {
   const [nodeResults, setNodeResults] = useState({});
   const [me, setMe] = useState(null);
   const [modal, setModal] = useState(null);          // 'users' | 'password'
-  const [showSched, setShowSched] = useState(false);
-  const [schedTick, setSchedTick] = useState(0);
-  const [schedCount, setSchedCount] = useState(0);
+  const [board, setBoard] = useState(null);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [showMap, setShowMap] = useState(() => { try { return localStorage.getItem('ld-minimap') === '1'; } catch { return false; } });
+  useEffect(() => { try { localStorage.setItem('ld-minimap', showMap ? '1' : '0'); } catch { /* sem storage */ } }, [showMap]);
+  const [triggers, setTriggers] = useState({});      // agendadores: próxima execução, histórico
+  const [trigTick, setTrigTick] = useState(0);
   useEffect(() => { fetch('/api/auth/me').then((r) => r.json()).then((u) => u?.email && setMe(u)).catch(() => {}); }, []);
-  useEffect(() => {
-    fetch('/api/schedules').then((r) => r.json()).then((l) => Array.isArray(l) && setSchedCount(l.filter((x) => x.enabled).length)).catch(() => {});
-  }, [schedTick, showSched]);
+  useEffect(() => { fetch('/api/triggers').then((r) => r.json()).then((t) => t && !t.error && setTriggers(t)).catch(() => {}); }, [trigTick]);
+  useEffect(() => { document.title = `${board?.name || 'Quadro'} · Live Diagram`; }, [board?.name]);
   const [selected, setSelected] = useState(null); // {type:'node'|'edge', id}
   const [loaded, setLoaded] = useState(false);
   const [wsOnline, setWsOnline] = useState(false);
@@ -1557,7 +1504,11 @@ function Flow() {
 
   // ---------- carregar diagrama salvo ----------
   useEffect(() => {
-    fetch('/api/diagram').then((r) => r.json()).then((d) => {
+    fetch(`/api/boards/${encodeURIComponent(BOARD_ID)}/diagram`).then((r) => {
+      if (r.status === 404) { location.href = '/'; throw new Error('quadro não encontrado'); }
+      return r.json();
+    }).then((d) => {
+      setBoard(d.board || null);
       setNodes(d.nodes || []);
       setEdges(d.edges || []);
       setResults(d.results || {});
@@ -1570,7 +1521,7 @@ function Flow() {
   // ---------- salvar automaticamente ----------
   const save = useCallback(() => {
     const clean = (arr) => arr.map(({ selected, dragging, ...rest }) => rest);
-    fetch('/api/diagram', {
+    fetch(`/api/boards/${encodeURIComponent(BOARD_ID)}/diagram`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ nodes: clean(nodes), edges: clean(edges), viewport: getViewport() }),
     });
@@ -1592,7 +1543,7 @@ function Flow() {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'snapshot') { setResults(msg.results || {}); setNodeResults(msg.nodeResults || {}); }
         if (msg.type === 'node') setNodeResults((r) => ({ ...r, [msg.nodeId]: msg.result }));
-        if (msg.type === 'schedules') setSchedTick((t) => t + 1);
+        if (msg.type === 'schedules') setTrigTick((t) => t + 1);
         if (msg.type === 'status') setResults((r) => ({ ...r, [msg.edgeId]: msg.result }));
       };
       ws.onclose = (ev) => {
@@ -1731,9 +1682,11 @@ function Flow() {
       return;
     }
     const def = KINDS[item.kind];
+    const extra = item.kind === 'webhook' ? { hookToken: newToken(), onReceive: 'downstream', enabled: true }
+      : item.kind === 'schedule' ? { enabled: false, mode: 'weekly', time: '08:00', days: [0, 1, 2, 3, 4], every: 15, unit: 'min', target: 'downstream' } : {};
     const node = {
       id: uid('n'), type: 'device', position,
-      data: { kind: item.kind, label: item.label || def.name, ...(item.defaults || {}) },
+      data: { kind: item.kind, label: item.label || def.name, ...extra, ...(item.defaults || {}) },
     };
     setNodes((nds) => nds.concat(node));
     setSelected({ type: 'node', id: node.id });
@@ -1931,10 +1884,11 @@ function Flow() {
   const onConnect = useCallback((params) => {
     if (params.source === params.target) return;
     const target = nodes.find((n) => n.id === params.target);
+    const source = nodes.find((n) => n.id === params.source);
     const edge = {
       ...params, id: uid('e'), type: 'status',
       // destino que não é equipamento (sticky, forma, imagem…) não recebe teste
-      data: { label: '', check: { enabled: false, type: target?.type === 'device' ? suggestCheck(target?.data.kind, target?.data) : 'none', interval: 10, timeout: 3 } },
+      data: { label: '', check: { enabled: false, type: target?.type === 'device' ? suggestCheck(target?.data.kind, target?.data, source?.data?.kind) : 'none', interval: 10, timeout: 3 } },
     };
     setEdges((eds) => addEdge(edge, eds));
     setSelected({ type: 'edge', id: edge.id });
@@ -1973,6 +1927,7 @@ function Flow() {
       return;
     }
     const { label, ...rest } = node.data;
+    if (rest.hookToken) rest.hookToken = newToken();     // cada webhook tem a própria URL
     createNode({ kind: node.data.kind, label: `${label} (cópia)`, defaults: rest },
       { x: node.position.x + 40, y: node.position.y + 40 });
   };
@@ -1989,7 +1944,8 @@ function Flow() {
   // ---------- exportar / importar ----------
   const exportJson = () => {
     const blob = new Blob([JSON.stringify({ nodes, edges }, null, 2)], { type: 'application/json' });
-    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: 'diagrama.json' });
+    const fname = (board?.name || 'quadro').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w-]+/g, '-').toLowerCase();
+    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `${fname}.json` });
     a.click();
   };
   const importJson = (e) => {
@@ -2002,24 +1958,44 @@ function Flow() {
     e.target.value = '';
   };
   const clearAll = () => {
-    if (confirm('Apagar todo o diagrama?')) { setNodes([]); setEdges([]); setSelected(null); }
+    if (confirm('Apagar tudo deste quadro? (Ctrl+Z desfaz)')) { setNodes([]); setEdges([]); setSelected(null); }
   };
+
+  const renameBoard = (name) => apiSend('PATCH', `/api/boards/${encodeURIComponent(BOARD_ID)}`, { name }).then(setBoard).catch((e) => alert(e.message));
+  const boardAction = async (id) => {
+    if (id === 'rename') { const n = prompt('Nome do quadro:', board?.name || ''); if (n?.trim()) renameBoard(n.trim()); }
+    if (id === 'duplicate') { const b = await apiSend('POST', `/api/boards/${encodeURIComponent(BOARD_ID)}/duplicate`).catch((e) => alert(e.message)); if (b?.id) location.href = `/board/${b.id}`; }
+    if (id === 'export') exportJson();
+    if (id === 'import') fileInput.current.click();
+    if (id === 'clear') clearAll();
+    if (id === 'home') location.href = '/';
+    if (id === 'delete' && confirm(`Excluir o quadro "${board?.name}"? Não dá para desfazer.`)) {
+      await apiSend('DELETE', `/api/boards/${encodeURIComponent(BOARD_ID)}`).then(() => { location.href = '/'; }).catch((e) => alert(e.message));
+    }
+  };
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') setToolsOpen(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const selectEdge = useCallback((id) => setSelected({ type: 'edge', id }), []);
   const selNode = selected?.type === 'node' ? nodes.find((n) => n.id === selected.id) : null;
   const selEdge = selected?.type === 'edge' ? edges.find((e) => e.id === selected.id) : null;
 
   return html`
-    <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes, me }}>
+    <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes, me, triggers }}>
       <div className="layout">
-        <${Sidebar} onAdd=${addAtCenter} />
         <main className=${'canvas tool-' + tool.split(':')[0] + (showComments ? '' : ' hide-comments')} ref=${wrapper}>
-          <${BoardTools} tool=${tool} setTool=${setTool} pen=${pen} setPen=${setPen} onImage=${() => pickImage()}
+          <${BoardTools} tool=${tool} setTool=${(t) => { setTool(t); }} pen=${pen} setPen=${setPen} onImage=${() => pickImage()}
+            toolsOpen=${toolsOpen} onTools=${() => setToolsOpen(!toolsOpen)}
             onUndo=${undo} onRedo=${redo} canUndo=${history.current.past.length > 0 || (loaded && history.current.last !== null && snapshot(nodes, edges) !== history.current.last)} canRedo=${history.current.future.length > 0} />
+          ${toolsOpen && html`<${ToolsFlyout} onAdd=${addAtCenter} onClose=${() => setToolsOpen(false)} />`}
           ${tool === 'pen' && html`<${PenOverlay} pen=${pen} screenToFlowPosition=${screenToFlowPosition}
               onStroke=${(n) => setNodes((nds) => nds.concat(n))} />`}
           <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" ref=${imageInput} style=${{ display: 'none' }}
                  onChange=${(e) => { insertImage(e.target.files[0], imagePos.current); e.target.value = ''; }} />
+          <input type="file" accept=".json" ref=${fileInput} style=${{ display: 'none' }} onChange=${importJson} />
           <${ReactFlow}
             nodes=${nodes} edges=${edges}
             onNodesChange=${onNodesChange} onEdgesChange=${onEdgesChange}
@@ -2041,54 +2017,51 @@ function Flow() {
             connectionLineStyle=${{ stroke: '#6366f1', strokeWidth: 2 }}
             deleteKeyCode=${['Delete', 'Backspace']}
             snapToGrid=${true} snapGrid=${[10, 10]}
+            minZoom=${0.02} maxZoom=${4}
             proOptions=${{ hideAttribution: true }}
           >
-            <${Background} gap=${20} size=${1.2} color="#cbd5e1" />
-            <${Controls} position="bottom-left" />
-            <${MiniMap} pannable zoomable nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : n.type === 'condition' ? '#c4b5fd' : n.type === 'comment' ? '#fbbf24' : boardMiniColor(n))} position="bottom-right" />
-            <${Panel} position="top-left" className="toolbar">
-              <span className=${'ws ' + (wsOnline ? 'on' : 'off')} title="Conexão com o servidor Python"></span>
-              <span className="pill green">${counts.online} online</span>
-              ${counts.warning > 0 && html`<span className="pill amber">${counts.warning} atenção</span>`}
-              <span className="pill red">${counts.offline} offline</span>
-              ${run?.paused > 0 && html`<span className="pill slate" title="Monitoramento contínuo pausado durante a execução">⏸ pausado</span>`}
-              <div className="sep"></div>
-              <button className="btn run" onClick=${runFlow} disabled=${!!run} title="Executa todas as conexões do fluxo, na ordem das setas">
-                <${Play} size=${14} fill="currentColor" /> Executar fluxo</button>
-              <div className="sep"></div>
-              <button className=${'btn' + (showSched ? ' active-btn' : '')} title="Agendador: executar o fluxo automaticamente"
-                onClick=${() => { setSelected(null); setShowSched(!showSched); }}>
-                <${CalendarClock} size=${14} /><span className="btn-label"> Agendador</span>${schedCount > 0 ? html` <span className="count">${schedCount}</span>` : ''}</button>
-              <button className=${'btn' + (showComments ? '' : ' off')} onClick=${() => setShowComments(!showComments)}
-                title=${showComments ? 'Ocultar comentários' : 'Mostrar comentários'}>
-                <${MessageCircle} size=${14} /> ${openComments > 0 ? openComments : ''} ${showComments ? '' : '(ocultos)'}</button>
-              <div className="sep"></div>
-              <button className="btn" onClick=${exportJson} title="Exportar"><${Download} size=${14} /><span className="btn-label"> Exportar</span></button>
-              <button className="btn" onClick=${() => fileInput.current.click()} title="Importar"><${Upload} size=${14} /><span className="btn-label"> Importar</span></button>
-              <button className="btn" onClick=${clearAll} title="Limpar"><${Trash2} size=${14} /><span className="btn-label"> Limpar</span></button>
-              <input type="file" accept=".json" ref=${fileInput} style=${{ display: 'none' }} onChange=${importJson} />
-              ${me && html`<div className="sep"></div><${UserMenu} me=${me} onOpen=${setModal} />`}
+            <${Background} variant=${BackgroundVariant.Lines} gap=${24} lineWidth=${1} color="#e4e4e7" />
+            ${showMap && html`<${MiniMap} pannable zoomable className="minimap" nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : n.type === 'condition' ? '#c4b5fd' : n.type === 'comment' ? '#fbbf24' : boardMiniColor(n))} position="bottom-right" />`}
+            <${Panel} position="top-left" className="float-panel">
+              <${BoardHeader} board=${board} onRename=${renameBoard} onAction=${boardAction} />
             <//>
-            ${run && html`<${Panel} position="top-right">
+            <${Panel} position="top-right" className="float-panel">
+              <div className="actions-card">
+                <span className=${'ws ' + (wsOnline ? 'on' : 'off')} title=${wsOnline ? 'Conectado ao servidor' : 'Sem conexão com o servidor'}></span>
+                <span className="pill green" title="Conexões online">${counts.online}</span>
+                ${counts.warning > 0 && html`<span className="pill amber" title="Atenção">${counts.warning}</span>`}
+                <span className="pill red" title="Conexões offline">${counts.offline}</span>
+                ${run?.paused > 0 && html`<span className="pill slate" title="Monitoramento contínuo pausado durante a execução">⏸</span>`}
+                <span className="ac-sep"></span>
+                <button className=${'ac-btn' + (showComments ? '' : ' off')} onClick=${() => setShowComments(!showComments)}
+                  title=${showComments ? 'Ocultar comentários' : 'Mostrar comentários'}>
+                  <${MessageCircle} size=${18} />${openComments > 0 && html`<span className="ac-count">${openComments}</span>`}</button>
+                <button className="ac-play" onClick=${runFlow} disabled=${!!run} title="Executar fluxo: roda conexões, requisições, códigos e queries na ordem das setas">
+                  <${Play} size=${15} fill="currentColor" /> <span>Executar fluxo</span></button>
+                ${me && html`<${UserMenu} me=${me} onOpen=${setModal} />`}
+              </div>
+            <//>
+            <${Panel} position="bottom-right" className="float-panel"><${ZoomBar} showMap=${showMap} setShowMap=${setShowMap} /><//>
+            ${run && html`<${Panel} position="top-right" className="run-wrap">
               <${RunPanel} run=${run} edges=${edges} nodes=${nodes} onOk=${finishRun}
                 onStop=${() => { cancelRun.current = true; }} onSelect=${(st) => setSelected({ type: st.kind, id: st.id })} />
             <//>`}
             ${tool !== 'select' && html`<${Panel} position="bottom-center" className="tool-hint">
               ${tool === 'pen' ? 'Desenhe na tela · Esc para sair da caneta' : tool === 'image' ? 'Escolha a imagem' : tool === 'comment' ? 'Clique onde quer comentar · Esc cancela' : 'Clique na tela para inserir · Esc cancela'}
             <//>`}
-            ${loaded && nodes.length === 0 && html`
+            ${loaded && nodes.length === 0 && !toolsOpen && html`
               <${Panel} position="top-center" className="empty">
-                <${Plus} size=${16} /> Arraste um ícone da barra lateral para começar
+                <button className="empty-btn" onClick=${() => setToolsOpen(true)}><${Plus} size=${16} /> Abrir Ferramentas para adicionar componentes</button>
               <//>`}
           <//>
         </main>
-        ${showSched && !selected && html`<${SchedulePanel} nodes=${nodes} tick=${schedTick} onClose=${() => setShowSched(false)} />`}
         ${modal === 'users' && me && html`<${UsersModal} me=${me} onClose=${() => setModal(null)} />`}
         ${modal === 'password' && html`<${PasswordModal} onClose=${() => setModal(null)} />`}
         ${selNode?.type === 'condition' && html`<${ConditionPanel} key=${selNode.id} node=${selNode} nodes=${nodes}
             getLastResult=${lastResultFor} onChange=${(p) => updateNode(selNode.id, p)}
             onDelete=${() => deleteNode(selNode.id)} onDuplicate=${() => duplicateNode(selNode)} onClose=${() => setSelected(null)} />`}
         ${selNode?.type === 'device' && html`<${NodePanel} key=${selNode.id} node=${selNode} nodes=${nodes} edges=${edges} nodeResult=${nodeResults[selNode.id]}
+            trigger=${triggers[selNode.id]} onTrigTick=${() => setTrigTick((t) => t + 1)}
             onChange=${(p) => updateNode(selNode.id, p)} onDelete=${() => deleteNode(selNode.id)}
             onResizable=${(on) => setNodeResizable(selNode.id, on)}
             onDuplicate=${() => duplicateNode(selNode)} onClose=${() => setSelected(null)} />`}

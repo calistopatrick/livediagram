@@ -4,7 +4,7 @@
 import {
   Server, Monitor, Cpu, Container, Ship, Router, ShieldCheck, Split, Cloud,
   Webhook, Boxes, Globe, ArrowRightLeft, Zap, Database, Waves, Layers, Warehouse,
-  HardDrive, Workflow, Code, User, Smartphone, Terminal, GitBranch,
+  HardDrive, Workflow, Code, User, Smartphone, Terminal, GitBranch, RadioTower, CalendarClock,
 } from 'lucide-react';
 
 const ENV = { key: 'env', label: 'Ambiente', type: 'select', options: ['', 'Produção', 'Homologação', 'Desenvolvimento', 'Teste'] };
@@ -92,6 +92,10 @@ export const KINDS = {
     fields: [URL_F, { key: 'healthPath', label: 'Endpoint de health', placeholder: '/' }, { key: 'framework', label: 'Framework' }, ENV],
     subtitle: (d) => d.url || '',
   },
+  webhook: {
+    name: 'Webhook', icon: RadioTower, color: '#0891b2', fields: [],
+    subtitle: (d) => (d.enabled === false ? 'desativado' : 'recebe chamadas e inicia o fluxo'),
+  },
   queue: {
     name: 'Fila / Mensageria', icon: ArrowRightLeft, color: '#f97316',
     fields: [{ key: 'tech', label: 'Tecnologia', type: 'select', options: ['', 'Kafka', 'RabbitMQ', 'AWS SQS', 'Azure Service Bus', 'Azure Event Hubs', 'Google Pub/Sub', 'Redis Streams'] },
@@ -171,6 +175,11 @@ export const KINDS = {
     subtitle: () => 'só aparece no Executar fluxo',
   },
 
+  schedule: {
+    name: 'Agendador', icon: CalendarClock, color: '#0ea5e9', fields: [],
+    subtitle: (d) => (d.enabled ? 'agendado' : 'pausado'),
+  },
+
   // ---------------- Pessoas ----------------
   user: {
     name: 'Usuário', icon: User, color: '#0f766e',
@@ -203,7 +212,7 @@ export const SIDEBAR = [
     { kind: 'router' }, { kind: 'firewall' }, { kind: 'loadbalancer' }, { kind: 'cloud' },
   ] },
   { title: 'Aplicações & APIs', items: [
-    { kind: 'api' }, { kind: 'service' }, { kind: 'web' }, { kind: 'queue' }, { kind: 'function' },
+    { kind: 'api' }, { kind: 'webhook' }, { kind: 'service' }, { kind: 'web' }, { kind: 'queue' }, { kind: 'function' },
   ] },
   { title: 'Dados', items: [
     { kind: 'database' },
@@ -216,7 +225,7 @@ export const SIDEBAR = [
   { title: 'Linguagens', items: ['Python', 'JavaScript', 'Java', 'Node.js', 'TypeScript', 'Go', 'C#', 'Scala', 'SQL', 'Rust']
       .map((lang) => ({ kind: 'language', label: lang, defaults: { language: lang } }))
       .concat([{ kind: 'script' }]) },
-  { title: 'Lógica', items: [{ kind: 'condition' }] },
+  { title: 'Lógica', items: [{ kind: 'schedule' }, { kind: 'condition' }] },
   { title: 'Pessoas & Clientes', items: [{ kind: 'user' }, { kind: 'mobile' }] },
 ];
 
@@ -233,7 +242,11 @@ export const isCode = (d) => isPython(d) || isJavaScript(d);
 export const isRunnable = (d) => isCode(d) || isPostgres(d);
 
 // Sugere o tipo de teste ao conectar, conforme o destino
-export function suggestCheck(kind, data = {}) {
+export const TRIGGER_KINDS = ['webhook', 'schedule'];
+
+export function suggestCheck(kind, data = {}, sourceKind = '') {
+  // ligação saindo de um gatilho (Webhook / Agendador) só indica a ordem: sem teste
+  if (TRIGGER_KINDS.includes(sourceKind) || TRIGGER_KINDS.includes(kind)) return 'none';
   if (isCode({ ...data, kind })) return 'run';
   if (['api', 'web', 'service', 'function', 'databricks', 'warehouse', 'kubernetes', 'pipeline'].includes(kind)) return 'http';
   if (['database', 'queue'].includes(kind)) return 'tcp';

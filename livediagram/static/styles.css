@@ -428,3 +428,78 @@ main.canvas { container-type: inline-size; }
 .toolbar .btn, .toolbar .pill { white-space: nowrap; }
 .hist-step { flex-wrap: wrap; row-gap: 0; }
 .hist-step span:last-child { flex-basis: 100%; padding-left: 14px; }
+
+/* =====================================================================
+   Quadro estilo Miro: cartões flutuantes sobre a grade
+   ===================================================================== */
+.layout { background: #f2f2f2; }
+.react-flow { background: #f2f2f2; }
+.float-panel { margin: 12px !important; }
+.board-card, .actions-card, .zoom-card {
+  display: flex; align-items: center; gap: 4px; background: #fff; border-radius: 12px; height: 48px; padding: 0 6px;
+  box-shadow: 0 1px 2px rgba(5,0,56,.08), 0 4px 16px rgba(5,0,56,.08); position: relative;
+}
+.bc-btn, .zc-btn, .ac-btn {
+  width: 36px; height: 36px; display: grid; place-items: center; border: 0; background: transparent; border-radius: 8px;
+  color: #1a1a2e; cursor: pointer; text-decoration: none; position: relative;
+}
+.bc-btn:hover, .zc-btn:hover, .ac-btn:hover { background: #f1f1f4; }
+.bc-logo { display: flex; align-items: center; gap: 7px; padding: 0 4px; text-decoration: none; color: #050038; }
+.logo-mark { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center;
+  background: linear-gradient(135deg, #6366f1 0%, #4f46e5 55%, #22c55e 140%); }
+.bc-sep, .ac-sep, .zc-sep { width: 1px; height: 24px; background: #e6e6ec; margin: 0 4px; }
+.bc-board-icon { width: 22px; height: 22px; border-radius: 6px; flex: none; margin-left: 2px; box-shadow: inset 0 0 0 2px rgba(255,255,255,.35); }
+.bc-name { font-size: 15px; font-weight: 500; color: #050038; padding: 4px 8px; border-radius: 6px; cursor: text; max-width: 320px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bc-name:hover { background: #f1f1f4; }
+.bc-name-input { font-size: 15px; font-weight: 500; padding: 4px 8px; border: 1px solid #6366f1; border-radius: 6px; outline: none; width: 260px;
+  box-shadow: 0 0 0 3px #e0e7ff; }
+.bc-menu { position: absolute; top: calc(100% + 8px); right: 0; min-width: 230px; background: #fff; border-radius: 10px; padding: 6px;
+  box-shadow: 0 12px 32px rgba(5,0,56,.18); display: flex; flex-direction: column; z-index: 40; }
+.bc-menu button { display: flex; align-items: center; gap: 10px; border: 0; background: transparent; padding: 9px 10px; border-radius: 7px;
+  font-size: 13.5px; color: #1a1a2e; cursor: pointer; text-align: left; }
+.bc-menu button:hover { background: #f1f1f4; }
+.bc-menu button.danger { color: #dc2626; }
+.menu-sep { height: 1px; background: #ececf1; margin: 4px 6px; }
+.actions-card { padding: 0 6px 0 10px; gap: 6px; }
+.actions-card .pill { min-width: 26px; text-align: center; }
+.ac-btn.off { color: #a1a1aa; }
+.ac-count { position: absolute; top: 2px; right: 1px; min-width: 15px; height: 15px; border-radius: 8px; background: #4f46e5; color: #fff;
+  font: 700 9.5px/15px system-ui, sans-serif; padding: 0 3px; }
+.ac-play { display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: #16a34a; color: #fff;
+  font-size: 13.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.ac-play:hover { background: #15803d; }
+.ac-play:disabled { opacity: .55; cursor: default; }
+.actions-card .user-btn { margin-left: 2px; }
+.zoom-card { padding: 0 6px; }
+.zc-btn.on { background: #eef2ff; color: #4f46e5; }
+.zc-val { min-width: 48px; text-align: center; font-size: 13.5px; font-weight: 500; color: #1a1a2e; font-variant-numeric: tabular-nums; }
+.react-flow__minimap.minimap { margin-bottom: 72px !important; margin-right: 12px !important; border-radius: 12px; border: 0;
+  box-shadow: 0 1px 2px rgba(5,0,56,.08), 0 4px 16px rgba(5,0,56,.08); }
+.run-wrap { margin-top: 72px !important; }
+@container (max-width: 980px) { .ac-play span { display: none; } .ac-play { padding: 0 10px; } .bc-name { max-width: 160px; } }
+
+/* barra de ferramentas vertical (esquerda) */
+.bt-column { top: 50%; transform: translateY(-50%); left: 12px; }
+.board-tools { border: 0; border-radius: 12px; box-shadow: 0 1px 2px rgba(5,0,56,.08), 0 4px 16px rgba(5,0,56,.08); padding: 6px; }
+.bt-btn { width: 40px; height: 40px; color: #1a1a2e; }
+.bt-btn.active { background: #e9e8ff; color: #3f37c9; }
+
+/* painel Ferramentas (abre ao lado da barra, como o "+" do Miro) */
+.tools-flyout { position: absolute; z-index: 8; left: 72px; top: 50%; transform: translateY(-50%); width: 316px;
+  max-height: min(680px, calc(100% - 120px)); display: flex; flex-direction: column; background: #fff; border-radius: 14px;
+  box-shadow: 0 12px 40px rgba(5,0,56,.18); overflow: hidden; animation: tf-in .14s ease-out; }
+@keyframes tf-in { from { opacity: 0; transform: translate(-8px, -50%); } to { opacity: 1; transform: translate(0, -50%); } }
+.tf-head { display: flex; align-items: center; padding: 14px 14px 10px; font-size: 15px; color: #050038; }
+.tools-flyout .search { margin: 0 14px 6px; }
+.tools-flyout .palette { padding: 0 14px 14px; }
+.empty-btn { display: flex; align-items: center; gap: 6px; border: 0; background: transparent; color: #4f46e5; font-size: 13px; font-weight: 600; cursor: pointer; }
+
+/* gatilhos */
+.trigger-box { display: grid; gap: 6px; padding: 10px; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; flex: none; }
+.trigger-box div { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.trigger-box span { color: #64748b; } .trigger-box b { color: #0f172a; text-align: right; }
+.copy-row { display: flex; gap: 6px; } .copy-row input { flex: 1; font-family: ui-monospace, monospace; font-size: 11.5px !important; }
+.sched-note.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+.panel-body > .seg { flex: none; align-self: stretch; }
+.panel-body > .seg .seg-btn { flex: 1; }

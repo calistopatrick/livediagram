@@ -1,10 +1,10 @@
 """
-Agendador: calcula quando cada agendamento deve rodar.
+Agendador: calcula quando cada nó de Agendador deve rodar.
 
-Formato de um agendamento (salvo em schedules.json):
+Campos do nó (data) usados aqui:
     {
-      "id": "s-…", "name": "Envio diário", "enabled": true,
-      "target": "flow" | "<id do nó>",       # fluxo inteiro ou só um nó
+      "enabled": true,
+      "target": "downstream" | "flow",        # nós depois do agendador ou o quadro inteiro
       "mode": "interval" | "daily" | "weekly",
       "every": 15, "unit": "min" | "h",       # mode = interval
       "time": "08:30",                        # mode = daily / weekly

@@ -121,13 +121,31 @@ Na checagem leve (cURL), um nó sem URL é testado por ping (ou pela porta TCP, 
 - Menu do usuário (avatar na barra superior): *Usuários* (administrador cria/exclui contas), *Alterar senha* e *Sair*.
 - Esqueceu a senha do único administrador? Pare o app, apague o `users.json` e crie a conta de novo.
 
-## Agendador
+## Tela inicial e quadros
 
-Botão **Agendador** na barra superior → *Novo agendamento*. Escolha o que executar (o **fluxo inteiro**, igual ao
-▶ Executar fluxo, ou **só um nó**) e quando: *a cada X minutos/horas*, *todo dia às HH:MM* ou *em dias da semana*.
-Cada agendamento mostra a próxima execução, a última (com resumo) e o histórico passo a passo; *Executar agora* roda na hora.
-As execuções acontecem no servidor enquanto o `python app.py` estiver aberto — mesmo com o navegador fechado.
-Os agendamentos ficam em `schedules.json` (fora do Git).
+Depois do login abre a **tela inicial** (no estilo do Miro): saudação, busca, *Começar algo novo* (quadro em branco ou
+modelos prontos) e *Voltar aos recentes* (lista ou grade, com favoritos ★, renomear, duplicar e excluir).
+Cada quadro é um diagrama separado, salvo em `boards/` (fora do Git). Na primeira execução desta versão o antigo
+`diagram.json` vira o quadro **"Meu primeiro quadro"** (o arquivo original fica como backup).
+
+Dentro do quadro: nome e menu (⋮) no canto superior esquerdo, status + comentários + **▶ Executar fluxo** + conta no
+canto superior direito, ferramentas na lateral e zoom/minimapa embaixo. O botão **Ferramentas** (chave inglesa, abaixo
+de Formas) abre todos os componentes: Infraestrutura, Aplicações & APIs, Dados, Linguagens, Lógica e Pessoas.
+
+## Agendador (nó)
+
+Em *Ferramentas → Lógica → Agendador*. Configure *a cada X minutos/horas*, *todo dia às HH:MM* ou *dias da semana*,
+ative e ligue o nó com uma seta ao primeiro passo. Ao disparar ele executa **os nós ligados depois dele** (ou o quadro
+inteiro). O painel mostra a próxima execução, *Executar agora* e o histórico. Roda no servidor enquanto o
+`python app.py` estiver aberto, mesmo com o navegador fechado.
+
+## Webhook (nó)
+
+Em *Ferramentas → Aplicações & APIs → Webhook*. Cada webhook tem uma URL própria (`/hook/<código>`) que outros sistemas
+chamam com GET/POST/PUT/PATCH. Os dados recebidos viram variáveis (`{{cliente}}`, `{{body}}`, `{{query}}`; no código
+`ctx["body"]`) e o fluxo ligado depois dele é executado. Opção de responder só depois de executar (devolve o resultado).
+A URL usa o endereço do computador onde o app roda: para receber chamadas de fora, deixe o app acessível na rede
+(`host="0.0.0.0"`) ou use um túnel (ngrok, Cloudflare Tunnel).
 
 ## JavaScript
 
@@ -149,7 +167,10 @@ variables.py     {{variáveis}} entre nós e extração do token da resposta
 runner.py        Execução do código Python/JavaScript e das queries PostgreSQL (pg8000)
 auth.py          Login: usuários, senhas (hash) e sessões
 scheduler.py     Agendador: cálculo da próxima execução
+boards.py        Quadros (vários diagramas), migração e modelos
 static/login.*   Tela de login
+static/home.*    Tela inicial (quadros)
+static/account.js  Menu da conta, usuários e senha
 static/
   index.html     Carrega React + React Flow via import map
   app.js         Canvas, barra lateral, painel de propriedades, linhas com status

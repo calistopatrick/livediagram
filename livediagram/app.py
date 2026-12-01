@@ -24,6 +24,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+import boards
 import scheduler
 from auth import COOKIE, Auth
 from checks import _result, build_curl, run_check
@@ -32,7 +33,6 @@ from variables import env_value, extract_from_http, mask, render, split_name, te
 
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
-DATA_FILE = BASE_DIR / "diagram.json"
 UPLOAD_DIR = STATIC_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 MAX_UPLOAD = 15 * 1024 * 1024  # 15 MB
@@ -62,15 +62,27 @@ class State:
     def paused(self) -> bool:
         return time.time() < self.paused_until
 
+    # ------------------------------------------------------------------ quadros
     def load(self) -> None:
-        if DATA_FILE.exists():
-            try:
-                self.diagram = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                print("diagram.json inválido – iniciando vazio")
+        self.index, self.boards = boards.load_all()
+        self.reindex()
 
-    def save(self) -> None:
-        DATA_FILE.write_text(json.dumps(self.diagram, ensure_ascii=False, indent=2), encoding="utf-8")
+    def reindex(self) -> None:
+        self.node_map: dict[str, dict] = {}
+        self.node_board: dict[str, str] = {}
+        for bid, d in self.boards.items():
+            for n in d.get("nodes", []):
+                self.node_map[n["id"]] = n
+                self.node_board[n["id"]] = bid
+
+    def all_nodes(self) -> list[dict]:
+        return [n for d in self.boards.values() for n in d.get("nodes", [])]
+
+    def all_edges(self) -> list[dict]:
+        return [e for d in self.boards.values() for e in d.get("edges", [])]
+
+    def save(self, bid: str) -> None:
+        boards.save_diagram(bid, self.boards[bid])
 
     async def broadcast(self, message: dict) -> None:
         dead = []
@@ -90,6 +102,7 @@ state = State()
 # Tipos de nó
 # --------------------------------------------------------------------------- #
 HTTP_KINDS = {"api", "service", "web", "function"}
+TRIGGER_KINDS = {"webhook", "schedule"}       # gatilhos: iniciam o fluxo, não executam nada sozinhos
 
 
 def ndata(node: dict | None) -> dict:
@@ -130,7 +143,7 @@ class Ctx:
 
     @classmethod
     def from_state(cls) -> "Ctx":
-        return cls(state.diagram.get("nodes", []), state.diagram.get("edges", []))
+        return cls(state.all_nodes(), state.all_edges())
 
     def find(self, ref: str) -> dict | None:
         if ref in self.nodes:
@@ -255,7 +268,9 @@ def cached_vars(node_id: str, fresh_only: bool = True) -> dict | None:
     entry = state.node_vars.get(node_id)
     if not entry:
         return None
-    node = next((n for n in state.diagram.get("nodes", []) if n.get("id") == node_id), None)
+    node = state.node_map.get(node_id)
+    if ndata(node).get("kind") in TRIGGER_KINDS:      # dados do webhook / agendador não expiram
+        return entry["vars"]
     ttl = float(ndata(node).get("varsTtl") or VARS_TTL)
     if fresh_only and time.time() - entry["at"] > ttl:
         return None
@@ -508,7 +523,7 @@ async def monitor_loop() -> None:
         try:
             ctx = Ctx.from_state()
             edge_ids = set()
-            for edge in state.diagram.get("edges", []):
+            for edge in state.all_edges():
                 edge_id = edge["id"]
                 edge_ids.add(edge_id)
                 cfg = build_check_config(edge, ctx.nodes)
@@ -536,7 +551,7 @@ def node_action(node: dict | None) -> str | None:
     if (node or {}).get("type") != "device":
         return None
     d = ndata(node)
-    if d.get("runInFlow") is False:
+    if d.get("runInFlow") is False or d.get("kind") in TRIGGER_KINDS:
         return None
     if is_python(node) or is_javascript(node):
         return "run" if (d.get("code") or "").strip() else None
@@ -590,17 +605,35 @@ def execution_plan(nodes: list, edges: list) -> list[dict]:
     return plan
 
 
-async def run_flow(target: str = "flow") -> dict:
-    """Executa o fluxo inteiro (ou só um nó) com o diagrama salvo. Devolve o resumo da execução."""
+def downstream(start: str, edges: list) -> set[str]:
+    """O nó e todos os que vêm depois dele seguindo as setas."""
+    seen, queue = {start}, [start]
+    while queue:
+        cur = queue.pop(0)
+        for e in edges:
+            if e.get("source") == cur and e.get("target") not in seen:
+                seen.add(e["target"])
+                queue.append(e["target"])
+    return seen
+
+
+async def run_flow(bid: str, target: str = "flow") -> dict:
+    """Executa um quadro: o fluxo inteiro, só o que vem depois de um nó ('from:<id>') ou um único nó ('<id>')."""
     ctx = Ctx.from_state()
-    nodes, edges = state.diagram.get("nodes", []), state.diagram.get("edges", [])
-    if target and target != "flow":
+    d = state.boards.get(bid) or {}
+    nodes, edges = d.get("nodes", []), d.get("edges", [])
+    if target.startswith("from:"):
+        keep = downstream(target[5:], edges)
+        nodes = [n for n in nodes if n["id"] in keep]
+        edges = [e for e in edges if e.get("source") in keep and e.get("target") in keep]
+        plan = execution_plan(nodes, edges)
+    elif target and target != "flow":
         node = ctx.nodes.get(target)
         act = node_action(node) or ("run" if is_runnable(node) else "request" if ndata(node).get("kind") in HTTP_KINDS else None)
         plan = [{"kind": "node", "id": target, "action": act}] if node and act else []
     else:
         plan = execution_plan(nodes, edges)
-    edges_by_id = {e["id"]: e for e in edges}
+    edges_by_id = {e["id"]: e for e in d.get("edges", [])}
     steps, start = [], time.time()
     for st in plan:
         try:
@@ -625,60 +658,81 @@ async def run_flow(target: str = "flow") -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Agendador
+# Gatilhos: nós de Agendador (horário) e Webhook (chamada externa)
 # --------------------------------------------------------------------------- #
-class Schedules:
+class Triggers:
     def __init__(self) -> None:
-        self.items: list[dict] = []
-        self.history: dict[str, list[dict]] = {}   # id → últimas execuções (memória)
+        self.next_run: dict[str, float | None] = {}   # nó agendador → próxima execução
+        self.sigs: dict[str, str] = {}
         self.running: set[str] = set()
+        self.history: dict[str, list[dict]] = {}      # nó → últimas execuções (memória)
 
-    def load(self) -> None:
-        self.items = scheduler.load()
-        now = datetime.now()
-        for s in self.items:
-            self.schedule_next(s, now)
+    @staticmethod
+    def rule(d: dict) -> str:
+        return json.dumps({k: d.get(k) for k in ("enabled", "mode", "every", "unit", "time", "days")}, sort_keys=True)
 
-    def schedule_next(self, s: dict, after: datetime) -> None:
-        nxt = scheduler.next_run(s, after) if s.get("enabled") else None
-        s["nextRun"] = nxt.timestamp() if nxt else None
+    def status(self) -> dict:
+        out = {}
+        for n in state.all_nodes():
+            if ndata(n).get("kind") == "schedule":
+                out[n["id"]] = {"nextRun": self.next_run.get(n["id"]), "running": n["id"] in self.running,
+                                "description": scheduler.describe(ndata(n)), "history": self.history.get(n["id"], [])[:15]}
+        return out
 
-    def public(self) -> list[dict]:
-        return [{**s, "description": scheduler.describe(s), "running": s["id"] in self.running,
-                 "history": self.history.get(s["id"], [])[:15]} for s in self.items]
-
-    async def run(self, s: dict, manual: bool = False) -> None:
-        if s["id"] in self.running:
-            return
-        self.running.add(s["id"])
+    async def fire(self, node_id: str, how: str) -> dict | None:
+        """how: 'downstream' (nós depois do gatilho), 'flow' (quadro inteiro)."""
+        if node_id in self.running:
+            return None
+        bid = state.node_board.get(node_id)
+        if not bid:
+            return None
+        node = state.node_map[node_id]
+        self.running.add(node_id)
         await state.broadcast({"type": "schedules"})
         try:
-            res = await run_flow(s.get("target") or "flow")
+            res = await run_flow(bid, f"from:{node_id}" if how != "flow" else "flow")
         except Exception as exc:  # noqa: BLE001
             res = {"at": time.time(), "duration": 0, "status": "error", "summary": f"erro: {exc}", "steps": []}
         finally:
-            self.running.discard(s["id"])
-        res["manual"] = manual
-        self.history.setdefault(s["id"], []).insert(0, res)
-        self.history[s["id"]] = self.history[s["id"]][:30]
-        s.update(lastRun=res["at"], lastStatus=res["status"], lastSummary=res["summary"])
-        scheduler.save([{k: v for k, v in x.items() if k != "nextRun"} for x in self.items])
-        print(f"[agendador] {s.get('name') or s['id']}: {res['summary']} ({res['duration']}s)")
+            self.running.discard(node_id)
+        self.history.setdefault(node_id, []).insert(0, res)
+        self.history[node_id] = self.history[node_id][:30]
+        st = {"online": "online", "warning": "warning", "none": "online"}.get(res["status"], "offline")
+        prev = state.node_results.get(node_id) or {}
+        what = "Recebido" if ndata(node).get("kind") == "webhook" else "Disparado"
+        label = f"{what} · nenhum nó ligado depois" if res["status"] == "none" else f"{res['summary']} · {res['duration']}s"
+        result = {**prev, "status": st, "label": label,
+                  "detail": f"Fluxo executado em {time.strftime('%d/%m %H:%M', time.localtime(res['at']))}: {res['summary']}",
+                  "checked_at": time.time(), "flow": res}
+        state.node_results[node_id] = result
+        print(f"[gatilho] {node_label(node)}: {res['summary']} ({res['duration']}s)")
+        await state.broadcast({"type": "node", "nodeId": node_id, "result": result})
         await state.broadcast({"type": "schedules"})
+        return res
 
 
-schedules = Schedules()
+triggers = Triggers()
 
 
 async def scheduler_loop() -> None:
     while True:
         try:
             now = datetime.now()
-            for s in list(schedules.items):
-                nxt = s.get("nextRun")
-                if s.get("enabled") and nxt and now.timestamp() >= nxt and s["id"] not in schedules.running:
-                    schedules.schedule_next(s, now)                  # já calcula a próxima
-                    asyncio.create_task(schedules.run(s))
+            for n in state.all_nodes():
+                d = ndata(n)
+                if d.get("kind") != "schedule":
+                    continue
+                nid, sig = n["id"], Triggers.rule(d)
+                if triggers.sigs.get(nid) != sig:               # regra nova ou alterada
+                    triggers.sigs[nid] = sig
+                    nxt = scheduler.next_run(d, now) if d.get("enabled") else None
+                    triggers.next_run[nid] = nxt.timestamp() if nxt else None
+                    await state.broadcast({"type": "schedules"})
+                nxt = triggers.next_run.get(nid)
+                if d.get("enabled") and nxt and now.timestamp() >= nxt and nid not in triggers.running:
+                    new = scheduler.next_run(d, now)
+                    triggers.next_run[nid] = new.timestamp() if new else None
+                    asyncio.create_task(triggers.fire(nid, d.get("target") or "downstream"))
         except Exception as exc:  # noqa: BLE001
             print("scheduler_loop:", exc)
         await asyncio.sleep(5)
@@ -687,7 +741,6 @@ async def scheduler_loop() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     state.load()
-    schedules.load()
     tasks = [asyncio.create_task(monitor_loop()), asyncio.create_task(scheduler_loop())]
     yield
     for t in tasks:
@@ -701,12 +754,13 @@ auth = Auth()
 # Login: tudo exige sessão, menos a própria tela de login
 # --------------------------------------------------------------------------- #
 PUBLIC_PATHS = {"/login", "/api/auth/state", "/api/auth/login", "/api/auth/signup", "/favicon.ico"}
+# /hook/<token> também é público: a "senha" é o próprio token secreto da URL
 
 
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     path = request.url.path
-    if path in PUBLIC_PATHS or path.startswith("/static/login"):
+    if path in PUBLIC_PATHS or path.startswith("/static/login") or path.startswith("/hook/"):
         return await call_next(request)
     user = auth.user_for(request.cookies.get(COOKIE))
     if not user:
@@ -758,6 +812,11 @@ async def auth_signup(payload: dict):
     if err:
         return JSONResponse({"error": err}, status_code=400)
     user = auth.create_user(name, email, pw, role="admin")
+    for meta in state.index.values():          # quadros migrados ficam com o primeiro administrador
+        if not meta.get("owner"):
+            meta["owner"] = meta.get("updatedBy") or user["email"]
+            meta["updatedBy"] = meta["updatedBy"] or user["email"]
+    boards.save_index(state.index)
     resp = JSONResponse({"ok": True, "user": user})
     set_session_cookie(resp, user["email"], True)
     return resp
@@ -829,68 +888,209 @@ async def auth_del_user(request: Request, email: str):
 
 
 # --------------------------------------------------------------------------- #
-# Agendador – API
+# Agendador / Webhook – API
 # --------------------------------------------------------------------------- #
-@app.get("/api/schedules")
-async def get_schedules():
-    return schedules.public()
+@app.get("/api/triggers")
+async def get_triggers():
+    return triggers.status()
 
 
-@app.put("/api/schedules")
-async def put_schedules(items: list[dict]):
-    now = datetime.now()
-    old = {s["id"]: s for s in schedules.items}
-    clean = []
-    for it in items:
-        if not it.get("id"):
-            continue
-        keep = {k: v for k, v in it.items() if k not in ("description", "running", "history", "nextRun")}
-        prev = old.get(it["id"], {})
-        for k in ("lastRun", "lastStatus", "lastSummary"):       # o resultado é do servidor
-            keep[k] = prev.get(k)
-        rule = lambda x: json.dumps({k: x.get(k) for k in ("enabled", "mode", "every", "unit", "time", "days")}, sort_keys=True)  # noqa: E731
-        keep["nextRun"] = prev.get("nextRun") if prev and rule(prev) == rule(keep) else None
-        if keep["nextRun"] is None:
-            schedules.schedule_next(keep, now)
-        clean.append(keep)
-    schedules.items = clean
-    scheduler.save([{k: v for k, v in x.items() if k != "nextRun"} for x in clean])
-    return schedules.public()
-
-
-@app.post("/api/schedules/{sid}/run")
-async def run_schedule_now(sid: str):
-    s = next((x for x in schedules.items if x["id"] == sid), None)
-    if not s:
-        return JSONResponse({"error": "Agendamento não encontrado (salve antes de executar)."}, status_code=404)
-    asyncio.create_task(schedules.run(s, manual=True))
+@app.post("/api/triggers/{nid}/run")
+async def run_trigger_now(nid: str):
+    node = state.node_map.get(nid)
+    if not node:
+        return JSONResponse({"error": "Salve o quadro antes de executar (aguarde 1 segundo)."}, status_code=404)
+    asyncio.create_task(triggers.fire(nid, ndata(node).get("target") or ndata(node).get("onReceive") or "downstream"))
     return {"ok": True}
 
 
-# --------------------------------------------------------------------------- #
-# API
-# --------------------------------------------------------------------------- #
+@app.api_route("/hook/{token}", methods=["GET", "POST", "PUT", "PATCH"])
+async def webhook_in(token: str, request: Request):
+    """Recebe a chamada de outro sistema e (opcionalmente) dispara o fluxo do quadro."""
+    node = next((n for n in state.all_nodes() if ndata(n).get("kind") == "webhook" and ndata(n).get("hookToken") == token), None)
+    if not node:
+        return JSONResponse({"ok": False, "error": "Webhook não encontrado."}, status_code=404)
+    d = ndata(node)
+    if d.get("enabled") is False:
+        return JSONResponse({"ok": False, "error": "Webhook desativado."}, status_code=423)
+    raw = (await request.body()).decode("utf-8", errors="replace")
+    try:
+        body = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        body = raw
+    query = dict(request.query_params)
+    values = {**(body if isinstance(body, dict) else {}), **query,
+              "body": body, "query": query, "method": request.method,
+              "receivedAt": datetime.now().isoformat(timespec="seconds")}
+    store_vars(node["id"], values)
+    result = _result("online", f"RECEBIDO · {request.method}", detail=f"Chamada recebida de {request.client.host if request.client else '?'}")
+    result["response"] = raw[:1500] or json.dumps(query, ensure_ascii=False)
+    result["vars"] = {k: mask(v) for k, v in values.items() if k not in ("body", "query")}
+    state.node_results[node["id"]] = result
+    await state.broadcast({"type": "node", "nodeId": node["id"], "result": result})
+    action = d.get("onReceive") or "downstream"
+    if action == "none":
+        return {"ok": True, "message": "Dados recebidos (fluxo não executado)."}
+    if d.get("waitResult"):
+        res = await triggers.fire(node["id"], action)
+        return {"ok": True, "status": (res or {}).get("status"), "summary": (res or {}).get("summary"), "steps": (res or {}).get("steps", [])}
+    asyncio.create_task(triggers.fire(node["id"], action))
+    return {"ok": True, "message": "Recebido. Fluxo iniciado."}
+
+
 @app.get("/")
-async def index():
+async def home():
+    return FileResponse(STATIC_DIR / "home.html")
+
+
+@app.get("/board/{bid}")
+async def board_page(bid: str):
+    if bid not in state.index:
+        return RedirectResponse("/", status_code=303)
     return FileResponse(STATIC_DIR / "index.html")
 
 
-@app.get("/api/diagram")
-async def get_diagram():
-    return {**state.diagram, "results": state.results, "nodeResults": state.node_results}
+# --------------------------------------------------------------------------- #
+# Quadros
+# --------------------------------------------------------------------------- #
+def board_public(meta: dict, me: dict) -> dict:
+    d = state.boards.get(meta["id"], {})
+    owner = auth.users.get(meta.get("owner") or "", {})
+    by = auth.users.get(meta.get("updatedBy") or "", {})
+    return {"id": meta["id"], "name": meta["name"], "color": meta.get("color"),
+            "owner": owner.get("name") or "—", "ownerEmail": meta.get("owner") or "",
+            "updated": meta.get("updated"), "updatedBy": by.get("name") or "",
+            "created": meta.get("created"), "opened": (meta.get("opened") or {}).get(me["email"]),
+            "starred": me["email"] in (meta.get("starred") or []),
+            "nodes": sum(1 for n in d.get("nodes", []) if n.get("type") == "device")}
 
 
-@app.put("/api/diagram")
-async def put_diagram(diagram: dict):
-    state.diagram = {"nodes": diagram.get("nodes", []), "edges": diagram.get("edges", []),
-                     "viewport": diagram.get("viewport")}
+def _touch(bid: str, me: dict, opened: bool = False, changed: bool = False) -> None:
+    meta = state.index[bid]
+    if not meta.get("owner"):                 # quadro migrado: o primeiro a abrir vira o dono
+        meta["owner"] = me["email"]
+    if opened:
+        meta.setdefault("opened", {})[me["email"]] = time.time()
+    if changed:
+        meta["updated"], meta["updatedBy"] = time.time(), me["email"]
+    boards.save_index(state.index)
+
+
+@app.get("/api/boards")
+async def list_boards(request: Request):
+    me = request.state.user
+    return sorted((board_public(m, me) for m in state.index.values()),
+                  key=lambda b: max(b["opened"] or 0, b["updated"] or 0), reverse=True)
+
+
+@app.post("/api/boards")
+async def create_board(request: Request, payload: dict):
+    me = request.state.user
+    bid = boards.new_id()
+    tpl = boards.template(payload.get("template") or "")
+    now = time.time()
+    color = boards.ICON_COLORS[len(state.index) % len(boards.ICON_COLORS)]
+    state.index[bid] = {"id": bid, "name": (payload.get("name") or "Quadro sem título").strip()[:120], "owner": me["email"],
+                        "created": now, "updated": now, "updatedBy": me["email"], "color": color, "starred": [], "opened": {}}
+    state.boards[bid] = {"nodes": tpl["nodes"], "edges": tpl["edges"], "viewport": None}
+    state.save(bid)
+    boards.save_index(state.index)
+    state.reindex()
+    return board_public(state.index[bid], me)
+
+
+@app.patch("/api/boards/{bid}")
+async def update_board(request: Request, bid: str, payload: dict):
+    me = request.state.user
+    meta = state.index.get(bid)
+    if not meta:
+        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
+    if "name" in payload and (payload["name"] or "").strip():
+        meta["name"] = payload["name"].strip()[:120]
+        meta["updated"], meta["updatedBy"] = time.time(), me["email"]
+    if "starred" in payload:
+        stars = set(meta.get("starred") or [])
+        stars.add(me["email"]) if payload["starred"] else stars.discard(me["email"])
+        meta["starred"] = sorted(stars)
+    boards.save_index(state.index)
+    return board_public(meta, me)
+
+
+@app.post("/api/boards/{bid}/duplicate")
+async def duplicate_board(request: Request, bid: str):
+    me = request.state.user
+    if bid not in state.index:
+        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
+    src = json.loads(json.dumps(state.boards[bid]))
+    # ids novos para não misturar resultados/variáveis com o original
+    remap = {n["id"]: boards.new_id("n") for n in src.get("nodes", [])}
+    for n in src.get("nodes", []):
+        n["id"] = remap[n["id"]]
+        if ndata(n).get("hookToken"):
+            n["data"]["hookToken"] = boards.secrets.token_urlsafe(18)
+    for e in src.get("edges", []):
+        e["id"], e["source"], e["target"] = boards.new_id("e"), remap.get(e["source"], e["source"]), remap.get(e["target"], e["target"])
+    txt = json.dumps(src)
+    for old, new in remap.items():
+        txt = txt.replace(f'"{old}"', f'"{new}"')
+    nid = boards.new_id()
+    now = time.time()
+    state.index[nid] = {**state.index[bid], "id": nid, "name": f"{state.index[bid]['name']} (cópia)", "owner": me["email"],
+                        "created": now, "updated": now, "updatedBy": me["email"], "starred": [], "opened": {}}
+    state.boards[nid] = json.loads(txt)
+    state.save(nid)
+    boards.save_index(state.index)
+    state.reindex()
+    return board_public(state.index[nid], me)
+
+
+@app.delete("/api/boards/{bid}")
+async def delete_board(request: Request, bid: str):
+    me = request.state.user
+    meta = state.index.get(bid)
+    if not meta:
+        return {"ok": True}
+    if meta.get("owner") and meta["owner"] != me["email"] and me.get("role") != "admin":
+        return JSONResponse({"error": "Só o dono do quadro ou um administrador pode excluir."}, status_code=403)
+    state.index.pop(bid)
+    state.boards.pop(bid, None)
+    boards.save_index(state.index)
+    boards.delete_files(bid)
+    state.reindex()
+    return {"ok": True}
+
+
+@app.get("/api/boards/{bid}/diagram")
+async def get_diagram(request: Request, bid: str):
+    if bid not in state.index:
+        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
+    _touch(bid, request.state.user, opened=True)
+    d = state.boards[bid]
+    ids = {n["id"] for n in d.get("nodes", [])}
+    eids = {e["id"] for e in d.get("edges", [])}
+    return {**d, "board": board_public(state.index[bid], request.state.user),
+            "results": {k: v for k, v in state.results.items() if k in eids},
+            "nodeResults": {k: v for k, v in state.node_results.items() if k in ids}}
+
+
+@app.put("/api/boards/{bid}/diagram")
+async def put_diagram(request: Request, bid: str, diagram: dict):
+    if bid not in state.index:
+        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
+    new = {"nodes": diagram.get("nodes", []), "edges": diagram.get("edges", []), "viewport": diagram.get("viewport")}
+    changed = json.dumps({k: new[k] for k in ("nodes", "edges")}, sort_keys=True) != \
+        json.dumps({k: state.boards[bid].get(k, []) for k in ("nodes", "edges")}, sort_keys=True)
+    state.boards[bid] = new
     # se a configuração de teste de uma conexão mudou, testa de novo imediatamente
-    for edge in state.diagram["edges"]:
+    for edge in new["edges"]:
         sig = json.dumps((edge.get("data") or {}).get("check"), sort_keys=True)
         if state.signatures.get(edge["id"]) != sig:
             state.signatures[edge["id"]] = sig
             state.last_run[edge["id"]] = 0
-    state.save()
+    state.save(bid)
+    state.reindex()
+    if changed:
+        _touch(bid, request.state.user, changed=True)
     return {"ok": True}
 
 
@@ -906,8 +1106,7 @@ async def check_now(payload: dict):
 
 
 def payload_ctx(payload: dict) -> Ctx:
-    return Ctx(payload.get("nodes") or state.diagram.get("nodes", []),
-               payload.get("edges") or state.diagram.get("edges", []))
+    return Ctx(payload.get("nodes") or state.all_nodes(), payload.get("edges") or state.all_edges())
 
 
 @app.post("/api/node/run")

@@ -5,6 +5,7 @@ diagram.json
 users.json
 sessions.json
 schedules.json
+boards/
 *.tmp
 
 # Imagens enviadas pela aplicação
