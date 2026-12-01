@@ -109,7 +109,11 @@ export const KINDS = {
   database: {
     name: 'Banco de Dados', icon: Database, color: '#10b981',
     fields: [{ key: 'engine', label: 'Engine', type: 'select', options: ['', 'PostgreSQL', 'MySQL', 'MariaDB', 'SQL Server', 'Oracle', 'MongoDB', 'Redis', 'Cassandra', 'Elasticsearch', 'SQLite', 'DynamoDB', 'Cosmos DB'] },
-      HOST, PORT, { key: 'dbName', label: 'Database / Schema' }, { key: 'version', label: 'Versão' }, ENV],
+      HOST, PORT, { key: 'dbName', label: 'Database / Schema' },
+      { key: 'dbUser', label: 'Usuário', placeholder: 'postgres' },
+      { key: 'dbPassword', label: 'Senha', type: 'password', placeholder: 'ou {{env.PG_SENHA}}' },
+      { key: 'dbSsl', label: 'SSL', type: 'select', options: ['', 'Obrigatório', 'Obrigatório (sem validar certificado)'] },
+      { key: 'version', label: 'Versão' }, ENV],
     subtitle: (d) => [d.engine, d.host].filter(Boolean).join(' · '),
   },
   datalake: {
@@ -212,8 +216,14 @@ export function colorFor(kind, data = {}) {
   return KINDS[kind]?.color || '#64748b';
 }
 
+// Nós que executam algo: Python (código) e PostgreSQL (query)
+export const isPython = (d = {}) => ['language', 'script'].includes(d.kind) && (d.language || '').toLowerCase().startsWith('python');
+export const isPostgres = (d = {}) => d.kind === 'database' && ['postgresql', 'postgres'].includes((d.engine || '').toLowerCase());
+export const isRunnable = (d) => isPython(d) || isPostgres(d);
+
 // Sugere o tipo de teste ao conectar, conforme o destino
-export function suggestCheck(kind) {
+export function suggestCheck(kind, data = {}) {
+  if (['language', 'script'].includes(kind) && (data.language || '').toLowerCase().startsWith('python')) return 'run';
   if (['api', 'web', 'service', 'function', 'databricks', 'warehouse', 'kubernetes', 'pipeline'].includes(kind)) return 'http';
   if (['database', 'queue'].includes(kind)) return 'tcp';
   return 'ping';

@@ -155,7 +155,10 @@ def build_request_parts(req: dict | None) -> dict:
     a = req.get("auth") or {}
     kind = (a.get("type") or "none").lower()
     if kind == "bearer" and a.get("token"):
-        headers.setdefault("Authorization", f"Bearer {a['token'].strip()}")
+        token = str(a["token"]).strip()
+        if token.lower().startswith("bearer "):   # evita "Bearer Bearer eyJ…"
+            token = token[7:].strip()
+        headers.setdefault("Authorization", f"Bearer {token}")
     elif kind == "basic" and (a.get("username") or a.get("password")):
         auth = (a.get("username") or "", a.get("password") or "")
     elif kind == "apikey" and a.get("keyName"):
@@ -208,10 +211,121 @@ async def check_http(url: str, method: str = "GET", timeout: float = 5.0,
         status = "offline"
     out = _result(status, label, code=code, latency=latency, detail=f"{method} {url} → {code}")
     try:
-        out["response"] = resp.text[:1500]
+        body = resp.text
     except Exception:  # noqa: BLE001
-        out["response"] = ""
+        body = ""
+    out["response"] = body[:1500]
+    # campos internos (removidos antes de enviar ao navegador): usados para extrair o token
+    out["_body"] = body[:200_000]
+    out["_headers"] = dict(resp.headers)
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Verificação leve ("cURL" / health check) – confirma que a API está no ar e
+# aceitando conexões SEM executar a chamada real (sem body, sem token, sem POST).
+#   mode = "connect" → só DNS + TCP + TLS (nenhuma requisição HTTP é feita)
+#   mode = "head"    → além disso envia um HEAD sem autenticação
+# --------------------------------------------------------------------------- #
+async def check_light(url: str, mode: str = "connect", timeout: float = 5.0, verify_ssl: bool = True) -> dict:
+    url = (url or "").strip()
+    if not url:
+        return _result("error", "SEM URL", detail="Informe a URL na conexão ou no nó de destino")
+    if "://" not in url:
+        url = "https://" + url
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    https = parsed.scheme == "https"
+    port = parsed.port or (443 if https else 80)
+    if not host:
+        return _result("error", "URL?", detail=f"URL inválida: {url}")
+
+    loop = asyncio.get_running_loop()
+    steps = []
+    t0 = time.perf_counter()
+    try:
+        await asyncio.wait_for(loop.getaddrinfo(host, port), timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        return _result("offline", "DNS FALHOU", detail=f"Não foi possível resolver {host}: {exc}")
+    t_dns = (time.perf_counter() - t0) * 1000
+    steps.append(f"DNS {t_dns:.0f} ms")
+
+    ssl_ctx = None
+    if https:
+        import ssl
+        ssl_ctx = ssl.create_default_context()
+        if not verify_ssl:
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+    t1 = time.perf_counter()
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ssl_ctx, server_hostname=host if https else None),
+            timeout=timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass
+    except asyncio.TimeoutError:
+        return _result("offline", "TIMEOUT", detail=f"{host}:{port} não respondeu em {timeout}s ({', '.join(steps)})")
+    except OSError as exc:
+        what = "TLS" if https and "SSL" in type(exc).__name__.upper() + str(exc).upper() else "TCP"
+        return _result("offline", f"{what} FALHOU", detail=f"{host}:{port} – {exc}")
+    t_conn = (time.perf_counter() - t1) * 1000
+    steps.append(f"{'TCP+TLS' if https else 'TCP'} {t_conn:.0f} ms")
+    total = (time.perf_counter() - t0) * 1000
+
+    if mode != "head":
+        return _result("online", f"UP · {total:.0f} ms", latency=total,
+                       detail=f"{host}:{port} aceitando conexões ({', '.join(steps)}). Nenhuma requisição HTTP enviada.")
+
+    t2 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=timeout, verify=verify_ssl, follow_redirects=False) as client:
+            resp = await client.head(url)
+    except httpx.HTTPError as exc:
+        return _result("warning", f"UP · HEAD falhou", latency=total,
+                       detail=f"Conexão OK ({', '.join(steps)}), mas o HEAD falhou: {type(exc).__name__}")
+    t_head = (time.perf_counter() - t2) * 1000
+    total = (time.perf_counter() - t0) * 1000
+    code = resp.status_code
+    steps.append(f"HEAD {code} {t_head:.0f} ms")
+    # Sem token um 401/403/405 é esperado: o servidor está no ar e respondendo.
+    status = "online" if code < 500 else "warning"
+    return _result(status, f"UP · HEAD {code} · {total:.0f} ms", code=code, latency=total,
+                   detail=f"{host} respondeu ({', '.join(steps)}). 401/403/405 sem token são normais aqui.")
+
+
+# --------------------------------------------------------------------------- #
+# Gera o comando cURL equivalente à requisição configurada
+# --------------------------------------------------------------------------- #
+def _sh_quote(s: str) -> str:
+    return "'" + str(s).replace("'", "'\"'\"'") + "'"
+
+
+def build_curl(url: str, method: str = "GET", request: dict | None = None, verify_ssl: bool = True,
+               timeout: float = 10, light: bool = False) -> str:
+    url = (url or "").strip()
+    if url and "://" not in url:
+        url = "http://" + url
+    if light:   # health check: só cabeçalhos, sem body e sem autenticação
+        return f"curl -sS -I --max-time {int(timeout)}{'' if verify_ssl else ' -k'} {_sh_quote(url)}"
+    parts = build_request_parts(request)
+    if parts["params"]:
+        from urllib.parse import urlencode
+        url += ("&" if "?" in url else "?") + urlencode(parts["params"])
+    lines = [f"curl -sS -X {(method or 'GET').upper()} {_sh_quote(url)}"]
+    if not verify_ssl:
+        lines.append("-k")
+    lines.append(f"--max-time {int(timeout)}")
+    for k, v in parts["headers"].items():
+        lines.append(f"-H {_sh_quote(f'{k}: {v}')}")
+    if parts["auth"]:
+        lines.append(f"-u {_sh_quote(':'.join(parts['auth']))}")
+    if parts["content"]:
+        lines.append(f"--data-raw {_sh_quote(parts['content'].decode('utf-8'))}")
+    return " \\\n  ".join(lines)
 
 
 def _matches_expected(code: int, expected: str) -> bool:
@@ -228,7 +342,7 @@ def _matches_expected(code: int, expected: str) -> bool:
 
 
 async def run_check(cfg: dict) -> dict:
-    """Despacha um teste conforme cfg['type'] ∈ {ping, tcp, http}."""
+    """Despacha um teste conforme cfg['type'] ∈ {ping, tcp, http, curl}."""
     kind = (cfg.get("type") or "").lower()
     timeout = float(cfg.get("timeout") or 3)
     if kind == "ping":
@@ -239,4 +353,7 @@ async def run_check(cfg: dict) -> dict:
         return await check_http(cfg.get("url", ""), cfg.get("method", "GET"), timeout,
                                 cfg.get("expected", ""), bool(cfg.get("verify_ssl", True)),
                                 cfg.get("request"))
+    if kind == "curl":
+        return await check_light(cfg.get("url", ""), cfg.get("lightMode") or "connect",
+                                 float(cfg.get("timeout") or 5), bool(cfg.get("verify_ssl", True)))
     return _result("error", "SEM TESTE", detail=f"Tipo de teste desconhecido: {kind!r}")

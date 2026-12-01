@@ -5,13 +5,14 @@ import {
   BaseEdge, EdgeLabelRenderer, getBezierPath, getStraightPath, getSmoothStepPath, addEdge, useNodesState, useEdgesState,
   useReactFlow, ConnectionMode, NodeResizer, reconnectEdge,
 } from '@xyflow/react';
-import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square } from 'lucide-react';
+import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw } from 'lucide-react';
 import htm from 'htm';
-import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR } from './catalog.js';
+import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isPostgres, isRunnable } from './catalog.js';
 import { boardNodeTypes, createBoardNode, boardMiniColor, BoardTools, PenOverlay } from './board.js';
 
 const html = htm.bind(React.createElement);
 const StatusCtx = createContext({ results: {}, nodeStatus: {}, selectEdge: () => {} });
+const postJson = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
 
 const STATUS_COLORS = {
   online: '#22c55e', warning: '#f59e0b', offline: '#ef4444', error: '#ef4444',
@@ -41,6 +42,30 @@ const nodeName = (n) => {
   return n.data.label || n.data.title || text || NODE_TYPE_NAMES[n.type] || '?';
 };
 const isMonitored = (edge) => !!edge?.data?.check?.enabled && (edge.data.check.type || 'none') !== 'none';
+
+// Nós anteriores (seguindo as setas ao contrário), do mais próximo ao mais distante
+function upstreamNodes(nodeId, nodes, edges, includeSelf = false) {
+  const order = [], seen = new Set([nodeId]), queue = [nodeId];
+  while (queue.length) {
+    const cur = queue.shift();
+    if (cur !== nodeId || includeSelf) order.push(cur);
+    for (const e of edges) if (e.target === cur && !seen.has(e.source)) { seen.add(e.source); queue.push(e.source); }
+  }
+  return order.map((id) => nodes.find((n) => n.id === id)).filter((n) => n?.type === 'device');
+}
+// API de login/autenticação (pelo nome ou URL) → fornece {{token}} automaticamente
+const AUTH_RE = /auth|login|logon|token|oauth|sign-?in|sso|autentic|sess/i;
+const looksLikeAuth = (d = {}) => AUTH_RE.test(`${d.label || ''} ${d.url || ''}`);
+// Variáveis que um nó disponibiliza para os próximos
+function producedVars(node) {
+  const d = node?.data || {};
+  if (isPython(d)) return ['(output do código)'];
+  if (isPostgres(d)) return ['(colunas da 1ª linha)', 'rowcount'];
+  if (!HTTP_KINDS.includes(d.kind)) return [];
+  const names = (d.extract || []).map((r) => (r.name || '').trim()).filter(Boolean);
+  if (d.autoToken !== false && looksLikeAuth(d) && !names.includes('token')) names.unshift('token');
+  return names;
+}
 
 // ============================================================================
 // Nó (ícone no diagrama)
@@ -335,6 +360,7 @@ function Field({ field, value, onChange }) {
       ${field.options.map((o) => html`<option key=${o} value=${o}>${o || '— selecione —'}</option>`)}
     </select>`;
   }
+  if (field.type === 'password') return html`<${Secret} value=${v} placeholder=${field.placeholder} onChange=${onChange} />`;
   if (field.type === 'textarea') {
     return html`<textarea rows="3" value=${v} placeholder=${field.placeholder || ''} onChange=${(e) => onChange(e.target.value)} />`;
   }
@@ -369,7 +395,7 @@ function Secret({ value, placeholder, onChange }) {
   </div>`;
 }
 
-function RequestEditor({ value, onChange, inherited, methodOptions }) {
+function RequestEditor({ value, onChange, inherited, methodOptions, upstream = [] }) {
   const req = value || {};
   const auth = req.auth || { type: 'none' };
   const headers = req.headers || [];
@@ -401,10 +427,7 @@ function RequestEditor({ value, onChange, inherited, methodOptions }) {
       ${tab === 'auth' && html`<div className="tab-body">
         <label>Tipo<${Select} value=${auth.type || 'none'} options=${AUTH_TYPES} onChange=${(v) => setAuth({ type: v })} /></label>
         ${auth.type === 'none' && inherited?.auth && html`<div className="hint">Usando a autenticação do nó de destino (${inherited.auth}).</div>`}
-        ${auth.type === 'bearer' && html`<${React.Fragment}>
-          <label>Token<${Secret} value=${auth.token} placeholder="eyJhbGciOi…" onChange=${(v) => setAuth({ token: v })} /></label>
-          <div className="hint">Enviado como <code>Authorization: Bearer {token}</code></div>
-        <//>`}
+        ${auth.type === 'bearer' && html`<${TokenSource} auth=${auth} setAuth=${setAuth} upstream=${upstream} />`}
         ${auth.type === 'basic' && html`<div className="row">
           <label>Usuário<input value=${auth.username || ''} onChange=${(e) => setAuth({ username: e.target.value })} /></label>
           <label>Senha<${Secret} value=${auth.password} onChange=${(v) => setAuth({ password: v })} /></label>
@@ -427,7 +450,7 @@ function RequestEditor({ value, onChange, inherited, methodOptions }) {
         </div>`)}
         <button type="button" className="btn" onClick=${() => set({ headers: [...headers, { key: '', value: '', enabled: true }] })}><${Plus} size=${14} /> Adicionar header</button>
         ${inherited?.headers > 0 && html`<div className="hint">+ ${inherited.headers} header(s) herdado(s) do nó de destino.</div>`}
-        <div className="hint">Ex.: <code>SOAPAction</code>, <code>Accept</code>, <code>X-Tenant</code>…</div>
+        <div className="hint">Ex.: <code>SOAPAction</code>, <code>Accept</code>, <code>X-Tenant</code>… Valores aceitam <code>{{token}}</code>.</div>
       </div>`}
 
       ${tab === 'body' && html`<div className="tab-body">
@@ -444,29 +467,199 @@ function RequestEditor({ value, onChange, inherited, methodOptions }) {
     </div>`;
 }
 
-function NodePanel({ node, onChange, onResizable, onDelete, onDuplicate, onClose }) {
+// Origem do token Bearer: digitado manualmente ou vindo de um nó anterior (ex.: API de autenticação)
+function TokenSource({ auth, setAuth, upstream }) {
+  const src = auth.tokenFrom || {};
+  const fromNode = src.mode === 'node';
+  const producers = upstream.filter((n) => producedVars(n).length);
+  const setSrc = (patch) => setAuth({ tokenFrom: { mode: 'node', var: 'token', node: '', ...src, ...patch } });
+  const chosen = producers.find((n) => n.id === src.node);
+  const varOptions = chosen ? producedVars(chosen).filter((v) => !v.startsWith('(')) : [];
+  return html`<${React.Fragment}>
+    <label>Origem do token
+      <${Select} value=${fromNode ? 'node' : 'manual'}
+        options=${[['manual', 'Digitar manualmente'], ['node', 'Usar token de um nó anterior']]}
+        onChange=${(v) => setAuth({ tokenFrom: v === 'node' ? { mode: 'node', var: src.var || 'token', node: src.node || producers[0]?.id || '' } : { mode: 'manual' } })} /></label>
+    ${!fromNode && html`<${React.Fragment}>
+      <label>Token<${Secret} value=${auth.token} placeholder="eyJhbGciOi…  ou  {{token}}" onChange=${(v) => setAuth({ token: v })} /></label>
+      <div className="hint">Enviado como <code>Authorization: Bearer {token}</code> (o prefixo "Bearer" é opcional).</div>
+    <//>`}
+    ${fromNode && html`<${React.Fragment}>
+      <div className="row">
+        <label>Nó<${Select} value=${src.node || ''} onChange=${(v) => setSrc({ node: v })}
+          options=${[['', 'Automático (mais próximo)'], ...producers.map((n) => [n.id, nodeName(n)])]} /></label>
+        <label>Variável<input value=${src.var || 'token'} list="token-vars" onChange=${(e) => setSrc({ var: e.target.value })} />
+          <datalist id="token-vars">${varOptions.map((v) => html`<option key=${v} value=${v} />`)}</datalist></label>
+      </div>
+      <div className="hint token-hint"><${KeyRound} size=${13} />
+        ${producers.length
+          ? html`<span>O token é obtido ${chosen ? html`de <b>${nodeName(chosen)}</b>` : 'do nó anterior mais próximo'} e reutilizado até expirar. Se ainda não houver token, o login é feito automaticamente antes desta chamada.</span>`
+          : html`<span>Nenhum nó anterior gera token. Ligue a API de autenticação a esta com uma seta (Autenticação → esta API). Se o nome dela não tiver "auth"/"login"/"token", configure "Extrair campo da resposta" nela.</span>`}
+      </div>
+    <//>`}
+  <//>`;
+}
+
+// Editor de código com Tab = 4 espaços e Ctrl+Enter para executar
+function CodeEditor({ value, onChange, placeholder, onRun, rows = 12 }) {
+  const onKeyDown = (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && onRun) { e.preventDefault(); onRun(); return; }
+    if (e.key !== 'Tab') return;
+    e.preventDefault();
+    const el = e.target, start = el.selectionStart, end = el.selectionEnd, v = el.value;
+    const next = v.slice(0, start) + '    ' + v.slice(end);
+    onChange(next);
+    requestAnimationFrame(() => { el.selectionStart = el.selectionEnd = start + 4; });
+  };
+  const lines = (value || '').split('\n').length;
+  return html`<div className="code-editor">
+    <div className="code-gutter">${Array.from({ length: Math.max(lines, rows) }, (_, i) => html`<div key=${i}>${i + 1}</div>`)}</div>
+    <textarea className="code" rows=${rows} spellCheck="false" wrap="off" value=${value || ''} placeholder=${placeholder}
+      onChange=${(e) => onChange(e.target.value)} onKeyDown=${onKeyDown}
+      onScroll=${(e) => { e.target.previousSibling.scrollTop = e.target.scrollTop; }} />
+  </div>`;
+}
+
+// Saída de uma execução: stdout/stderr do Python, tabela do SQL, variáveis geradas
+function RunOutput({ result }) {
+  if (!result) return null;
+  const vars = Object.entries(result.vars || {});
+  return html`<div className="run-output">
+    ${result.columns?.length > 0 && html`<div className="sql-table"><table>
+      <thead><tr>${result.columns.map((c) => html`<th key=${c}>${c}</th>`)}</tr></thead>
+      <tbody>${(result.rows || []).slice(0, 100).map((r, i) => html`<tr key=${i}>${r.map((v, j) => html`<td key=${j}>${v === null ? html`<i>null</i>` : typeof v === 'object' ? JSON.stringify(v) : String(v)}</td>`)}</tr>`)}</tbody>
+    </table>${result.total > 100 && html`<div className="hint">Mostrando 100 de ${result.total} linhas.</div>`}</div>`}
+    ${result.stdout && html`<div className="out-label">Saída (print)</div><pre className="out">${result.stdout}</pre>`}
+    ${result.stderr && html`<div className="out-label error">Erros</div><pre className="out err">${result.stderr}</pre>`}
+    ${vars.length > 0 && html`<div className="out-label">Variáveis para os próximos nós</div>
+      <div className="vars">${vars.map(([k, v]) => html`<div key=${k}><code>{{${k}}}</code><span>${v}</span></div>`)}</div>`}
+  </div>`;
+}
+
+const PY_PLACEHOLDER = `# Variáveis dos nós anteriores ficam em ctx
+# ex.: token da API de autenticação
+token = ctx.get("token")
+print("token recebido:", (token or "")[:12], "...")
+
+# o que você colocar em output fica disponível
+# para os próximos nós como {{nome}}
+output = {"status": "ok"}`;
+const SQL_PLACEHOLDER = `SELECT id, nome, criado_em
+FROM clientes
+WHERE ativo = true
+ORDER BY criado_em DESC
+LIMIT 50;`;
+
+function NodePanel({ node, nodes, edges, nodeResult, onChange, onResizable, onDelete, onDuplicate, onClose }) {
   const def = KINDS[node.data.kind];
+  const d = node.data;
   const set = (key) => (val) => onChange({ [key]: val });
+  const [running, setRunning] = useState(false);
+  const [localResult, setLocalResult] = useState(null);
+  const [liveVars, setLiveVars] = useState(null);
+  const result = localResult && (!nodeResult || localResult.checked_at >= nodeResult.checked_at) ? localResult : nodeResult;
+  const upstream = useMemo(() => upstreamNodes(node.id, nodes, edges), [node.id, nodes, edges]);
+  const python = isPython(d), postgres = isPostgres(d), http = HTTP_KINDS.includes(d.kind);
+  // variáveis disponíveis (o nó mais próximo vence quando o nome se repete)
+  const available = [];
+  for (const n of upstream) for (const v of producedVars(n)) {
+    if (!v.startsWith('(') && !available.some(([x]) => x === v)) available.push([v, nodeName(n)]);
+  }
+
+  const runNode = async () => {
+    setRunning(true);
+    try { setLocalResult(await postJson('/api/node/run', { node, nodes, edges })); }
+    catch (err) { setLocalResult({ status: 'error', label: 'ERRO', detail: String(err), checked_at: Date.now() / 1000 }); }
+    setRunning(false);
+  };
+  const loadVars = () => fetch('/api/vars').then((r) => r.json()).then((v) => setLiveVars(v[node.id] || { vars: {} }));
+  const clearVars = () => fetch(`/api/vars/${node.id}`, { method: 'DELETE' }).then(loadVars);
+  useEffect(() => { if (http) loadVars(); }, [node.id]);
+
+  const rules = d.extract || [];
+  const setRule = (i, patch) => set('extract')(rules.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+
   return html`
-    <div className="panel">
+    <div className=${'panel' + (python || postgres ? ' wide' : '')}>
       <header>
-        <div className="panel-icon" style=${{ background: colorFor(node.data.kind, node.data) }}><${KindIcon} kind=${node.data.kind} data=${node.data} size=${18} /></div>
-        <div><div className="panel-kind">${def.name}</div><div className="panel-title">${node.data.label || def.name}</div></div>
+        <div className="panel-icon" style=${{ background: colorFor(d.kind, d) }}><${KindIcon} kind=${d.kind} data=${d} size=${18} /></div>
+        <div><div className="panel-kind">${def.name}</div><div className="panel-title">${d.label || def.name}</div></div>
         <button className="icon-btn" onClick=${onClose} title="Fechar"><${X} size=${16} /></button>
       </header>
       <div className="panel-body">
         <label className="switch" title="Mostra alças nas bordas do quadrado para aumentar/diminuir">
-          <input type="checkbox" checked=${!!node.data.resizable} onChange=${(e) => onResizable(e.target.checked)} />
+          <input type="checkbox" checked=${!!d.resizable} onChange=${(e) => onResizable(e.target.checked)} />
           <span>Editar tamanho do quadrado</span>
         </label>
-        ${node.data.resizable && html`<div className="hint">Arraste as bordas ou os cantos do quadrado selecionado. Desmarque para voltar ao tamanho padrão.</div>`}
-        <label>Nome<${Field} field=${{ key: 'label' }} value=${node.data.label} onChange=${set('label')} /></label>
-        ${def.fields.map((f) => html`<label key=${f.key}>${f.label}<${Field} field=${f} value=${node.data[f.key]} onChange=${set(f.key)} /></label>`)}
-        <label>Descrição<${Field} field=${{ type: 'textarea', placeholder: 'O que este componente faz…' }} value=${node.data.description} onChange=${set('description')} /></label>
-        ${HTTP_KINDS.includes(node.data.kind) && html`<${React.Fragment}>
+        ${d.resizable && html`<div className="hint">Arraste as bordas ou os cantos do quadrado selecionado. Desmarque para voltar ao tamanho padrão.</div>`}
+        <label>Nome<${Field} field=${{ key: 'label' }} value=${d.label} onChange=${set('label')} /></label>
+        ${def.fields.map((f) => html`<label key=${f.key}>${f.label}<${Field} field=${f} value=${d[f.key]} onChange=${set(f.key)} /></label>`)}
+        <label>Descrição<${Field} field=${{ type: 'textarea', placeholder: 'O que este componente faz…' }} value=${d.description} onChange=${set('description')} /></label>
+
+        ${http && html`<${React.Fragment}>
           <div className="section-title">Requisição (conexão)</div>
           <div className="hint">Método, token, headers e body usados pelas conexões que testam este nó via HTTP. Cada conexão pode sobrescrever.</div>
-          <${RequestEditor} value=${node.data.request} onChange=${set('request')} methodOptions=${HTTP_METHODS} />
+          <${RequestEditor} value=${d.request} onChange=${set('request')} methodOptions=${HTTP_METHODS} upstream=${upstream} />
+
+          <div className="section-title">Saída · variáveis da resposta</div>
+          <div className="hint">Use quando esta API devolve um token (login). Os próximos nós usam <code>{{token}}</code> ou "Usar token de um nó anterior".</div>
+          <label className="switch">
+            <input type="checkbox" checked=${d.autoToken !== false} onChange=${(e) => set('autoToken')(e.target.checked)} />
+            <span>Detectar token automaticamente (access_token, token, jwt…)</span>
+          </label>
+          ${rules.map((r, i) => html`<div key=${i} className="kv">
+            <input placeholder="nome (ex.: token)" value=${r.name || ''} onChange=${(e) => setRule(i, { name: e.target.value })} />
+            <input placeholder="caminho (ex.: data.accessToken)" value=${r.path || ''} onChange=${(e) => setRule(i, { path: e.target.value })} />
+            <button type="button" className="icon-btn" title="Remover" onClick=${() => set('extract')(rules.filter((_, j) => j !== i))}><${X} size=${14} /></button>
+          </div>`)}
+          <button type="button" className="btn" onClick=${() => set('extract')([...rules, { name: rules.length ? '' : 'token', path: '' }])}><${Plus} size=${14} /> Extrair campo da resposta</button>
+          <div className="hint">Caminho JSON: <code>access_token</code>, <code>data.token</code>, <code>result[0].id</code> · header: <code>header:Authorization</code></div>
+          <label>Reutilizar o token por (s)<${Field} field=${{ type: 'number', placeholder: '300' }} value=${d.varsTtl} onChange=${set('varsTtl')} /></label>
+          ${liveVars && html`<div className="vars-box">
+            <div className="vars-head"><${KeyRound} size=${13} /> Token / variáveis atuais
+              <button type="button" className="icon-btn" title="Atualizar" onClick=${loadVars}><${RefreshCw} size=${13} /></button>
+              ${Object.keys(liveVars.vars || {}).length > 0 && html`<button type="button" className="link-btn" onClick=${clearVars}>limpar</button>`}
+            </div>
+            ${Object.keys(liveVars.vars || {}).length
+              ? html`<div className="vars">${Object.entries(liveVars.vars).map(([k, v]) => html`<div key=${k}><code>{{${k}}}</code><span>${v}</span></div>`)}</div>`
+              : html`<div className="hint">Nenhum ainda. Teste a conexão que chega neste nó (o login) ou execute o fluxo.</div>`}
+          </div>`}
+        <//>`}
+
+        ${python && html`<${React.Fragment}>
+          <div className="section-title">Código Python</div>
+          <${CodeEditor} value=${d.code} onChange=${set('code')} placeholder=${PY_PLACEHOLDER} onRun=${runNode} rows=${14} />
+          <div className="hint">
+            <code>ctx</code> traz as variáveis dos nós anteriores${available.length ? html` (${available.map(([v, n], i) => html`<span key=${i}>${i ? ', ' : ''}<code>ctx["${v}"]</code> de ${n}</span>`)})` : ''}. <code>ctx["nodes"]["Nome do nó"]</code> separa por nó.
+            Defina <code>output = {...}</code> para passar valores adiante. Usa o Python e os pacotes do ambiente onde o app roda.
+          </div>
+          <label>Tempo máximo (s)<${Field} field=${{ type: 'number', placeholder: '30' }} value=${d.codeTimeout} onChange=${set('codeTimeout')} /></label>
+        <//>`}
+
+        ${postgres && html`<${React.Fragment}>
+          <div className="section-title">Query SQL</div>
+          <${CodeEditor} value=${d.query} onChange=${set('query')} placeholder=${SQL_PLACEHOLDER} onRun=${runNode} rows=${8} />
+          <label className="switch" title="Executa dentro de uma transação READ ONLY: INSERT/UPDATE/DELETE são bloqueados">
+            <input type="checkbox" checked=${d.readonly !== false} onChange=${(e) => set('readonly')(e.target.checked)} />
+            <span>Somente leitura (bloqueia INSERT/UPDATE/DELETE)</span>
+          </label>
+          ${d.readonly === false && html`<div className="hint error">Atenção: a query pode alterar dados e é gravada (commit) na hora.</div>`}
+          <div className="hint">Aceita <code>{{variável}}</code> dos nós anteriores${available.length ? html` (${available.map(([v], i) => html`<span key=${i}>${i ? ', ' : ''}<code>{{${v}}}</code></span>`)})` : ''}. A 1ª linha do resultado vira variável para os próximos nós.</div>
+          <label>Tempo máximo (s)<${Field} field=${{ type: 'number', placeholder: '30' }} value=${d.queryTimeout} onChange=${set('queryTimeout')} /></label>
+        <//>`}
+
+        ${(python || postgres) && html`<${React.Fragment}>
+          <button className="btn primary" onClick=${runNode} disabled=${running} title="Ctrl+Enter no editor também executa">
+            ${running ? html`<span className="spinner"></span> Executando…` : html`<${Play} size=${14} /> ${python ? 'Executar código' : 'Executar query'}`}</button>
+          ${result && html`<div className="result" style=${{ borderColor: STATUS_COLORS[result.status] }}>
+            <div className="result-head" style=${{ color: STATUS_COLORS[result.status] }}>
+              <span className="dot" style=${{ background: STATUS_COLORS[result.status] }}></span>
+              ${STATUS_TEXT[result.status] || result.status} — ${result.label}
+            </div>
+            <div className="result-detail">${result.detail}</div>
+            <${RunOutput} result=${result} />
+            ${result.checked_at && html`<div className="result-time">Executado: ${new Date(result.checked_at * 1000).toLocaleTimeString('pt-BR')}</div>`}
+          </div>`}
         <//>`}
       </div>
       <footer>
@@ -476,7 +669,42 @@ function NodePanel({ node, onChange, onResizable, onDelete, onDuplicate, onClose
     </div>`;
 }
 
-function EdgePanel({ edge, nodes, result, onChange, onTest, onDelete, onClose }) {
+const CHECK_TYPES = [
+  ['none', 'Sem teste'],
+  ['ping', 'Ping (ICMP)'],
+  ['tcp', 'Porta TCP'],
+  ['http', 'HTTP – chamada real da API'],
+  ['curl', 'cURL – checagem leve (health check)'],
+  ['run', 'Executar código / query do destino'],
+];
+
+// Mostra/copia o comando cURL equivalente à conexão
+function CurlBox({ edge, nodes, edges }) {
+  const [cmd, setCmd] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const load = async (resolve) => {
+    const r = await postJson('/api/curl', { edge, nodes, edges, resolve });
+    setCmd(r.command ? { text: r.command, resolved: resolve, missing: r.missing || [] } : { text: '', error: r.error });
+  };
+  const copy = () => { navigator.clipboard?.writeText(cmd.text); setCopied(true); setTimeout(() => setCopied(false), 1500); };
+  return html`<div className="curl-box">
+    <div className="row">
+      <button type="button" className="btn" onClick=${() => load(false)}><${Terminal} size=${14} /> Ver comando cURL</button>
+      <button type="button" className="btn" onClick=${() => load(true)} title="Troca {{token}} pelo valor real (pode fazer login na API de autenticação)"><${KeyRound} size=${14} /> Com token real</button>
+    </div>
+    ${cmd && (cmd.error ? html`<div className="hint error">${cmd.error}</div>` : html`<${React.Fragment}>
+      <pre className="out curl">${cmd.text}</pre>
+      <div className="row curl-actions">
+        <button type="button" className="btn" onClick=${copy}><${Copy} size=${14} /> ${copied ? 'Copiado!' : 'Copiar'}</button>
+        <button type="button" className="link-btn" onClick=${() => setCmd(null)}>fechar</button>
+      </div>
+      ${cmd.resolved && html`<div className="hint error">Contém o token real — não compartilhe.</div>`}
+      ${cmd.missing?.length > 0 && html`<div className="hint error">Não resolvido: ${cmd.missing.join(', ')}</div>`}
+    <//>`)}
+  </div>`;
+}
+
+function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onClose }) {
   const source = nodes.find((n) => n.id === edge.source);
   const target = nodes.find((n) => n.id === edge.target);
   const td = target?.data || {};
@@ -494,6 +722,11 @@ function EdgePanel({ edge, nodes, result, onChange, onTest, onDelete, onClose })
     body: (nodeReq.bodyType || 'none') !== 'none' && nodeReq.body ? BODY_TYPES.find(([k]) => k === nodeReq.bodyType)?.[1] : '',
   };
   const methodOpts = [['', `Herdar do nó (${nodeReq.method || 'GET'})`], ...HTTP_METHODS.map((m) => [m, m])];
+  const upstream = useMemo(() => upstreamNodes(edge.source, nodes, edges, true), [edge.source, nodes, edges]);
+  const runnable = isRunnable(td);
+  const typeOpts = CHECK_TYPES.filter(([k]) => k !== 'run' || runnable || type === 'run');
+  const [testing, setTesting] = useState(false);
+  const test = async () => { setTesting(true); try { await onTest(); } finally { setTesting(false); } };
 
   return html`
     <div className="panel">
@@ -516,7 +749,9 @@ function EdgePanel({ edge, nodes, result, onChange, onTest, onDelete, onClose })
           <span>Ativar teste contínuo</span>
         </label>
         <label>Tipo de teste
-          <${Field} field=${{ type: 'select', options: ['none', 'ping', 'tcp', 'http'] }} value=${type} onChange=${setCheck('type')} /></label>
+          <${Select} value=${type} options=${typeOpts} onChange=${setCheck('type')} /></label>
+        ${type === 'http' && check.enabled && Number(check.interval || 10) < 30 && html`<div className="hint">
+          O teste contínuo HTTP chama a API de verdade a cada ${check.interval || 10}s. Para só saber se ela está no ar, use <b>cURL – checagem leve</b>.</div>`}
 
         ${(type === 'ping' || type === 'tcp') && html`
           <label>IP / Host de destino
@@ -537,14 +772,36 @@ function EdgePanel({ edge, nodes, result, onChange, onTest, onDelete, onClose })
               <span>Ignorar certificado SSL (autoassinado)</span>
             </label>
             <div className="section-title">Requisição</div>
-            <${RequestEditor} value=${check.request} onChange=${setCheck('request')} inherited=${inherited} />
+            <${RequestEditor} value=${check.request} onChange=${setCheck('request')} inherited=${inherited} upstream=${upstream} />
+            <${CurlBox} edge=${edge} nodes=${nodes} edges=${edges} />
           <//>`}
+        ${type === 'curl' && html`
+          <${React.Fragment}>
+            <div className="hint">Confirma que a API está no ar e aceitando conexões <b>sem fazer a chamada real</b>: sem body, sem token, sem POST. Não gasta cota nem cria registros. Ideal para o teste contínuo.</div>
+            <label>URL
+              <${Field} field=${{ placeholder: inferredUrl ? `${inferredUrl} (do nó destino)` : 'https://api.empresa.com' }} value=${check.url} onChange=${setCheck('url')} /></label>
+            <label>Verificação
+              <${Select} value=${check.lightMode || 'connect'} onChange=${setCheck('lightMode')} options=${[
+                ['connect', 'Só conexão (DNS + TCP + TLS) – nenhuma requisição HTTP'],
+                ['head', 'HEAD sem token – confirma que o servidor HTTP responde'],
+              ]} /></label>
+            <label className="switch">
+              <input type="checkbox" checked=${check.verify_ssl === false} onChange=${(e) => setCheck('verify_ssl')(!e.target.checked)} />
+              <span>Ignorar certificado SSL (autoassinado)</span>
+            </label>
+            <${CurlBox} edge=${edge} nodes=${nodes} edges=${edges} />
+          <//>`}
+        ${type === 'run' && html`<div className="hint">
+          ${runnable ? html`Executa o ${isPython(td) ? 'código Python' : 'query'} de <b>${nodeName(target)}</b>. Configure no próprio nó (clique nele).`
+            : html`O destino não é um nó Python ou PostgreSQL.`}
+          ${check.enabled ? html` <b>Atenção:</b> com teste contínuo ele roda a cada ${check.interval || 60}s.` : ''}</div>`}
         ${type !== 'none' && html`<${React.Fragment}>
           <div className="row">
-            <label>Intervalo (s)<${Field} field=${{ type: 'number', placeholder: '10' }} value=${check.interval} onChange=${setCheck('interval')} /></label>
+            <label>Intervalo (s)<${Field} field=${{ type: 'number', placeholder: type === 'curl' || type === 'run' ? '60' : '10' }} value=${check.interval} onChange=${setCheck('interval')} /></label>
             <label>Timeout (s)<${Field} field=${{ type: 'number', placeholder: '3' }} value=${check.timeout} onChange=${setCheck('timeout')} /></label>
           </div>
-          <button className="btn primary" onClick=${onTest}><${Play} size=${14} /> Testar agora</button>
+          <button className="btn primary" onClick=${test} disabled=${testing}>
+            ${testing ? html`<span className="spinner"></span> Testando…` : html`<${Play} size=${14} /> ${type === 'run' ? 'Executar agora' : 'Testar agora'}`}</button>
         <//>`}
 
         ${result && html`
@@ -554,6 +811,7 @@ function EdgePanel({ edge, nodes, result, onChange, onTest, onDelete, onClose })
               ${STATUS_TEXT[result.status] || result.status} — ${result.label}
             </div>
             <div className="result-detail">${result.detail}</div>
+            <${RunOutput} result=${result} />
             ${result.response && html`<details className="result-response"><summary>Resposta do servidor</summary><pre>${result.response}</pre></details>`}
             <div className="result-time">Último teste: ${new Date(result.checked_at * 1000).toLocaleTimeString('pt-BR')}</div>
           </div>`}
@@ -641,6 +899,7 @@ function Flow() {
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
   const [results, setResults] = useState({});
+  const [nodeResults, setNodeResults] = useState({});
   const [selected, setSelected] = useState(null); // {type:'node'|'edge', id}
   const [loaded, setLoaded] = useState(false);
   const [wsOnline, setWsOnline] = useState(false);
@@ -656,6 +915,7 @@ function Flow() {
       setNodes(d.nodes || []);
       setEdges(d.edges || []);
       setResults(d.results || {});
+      setNodeResults(d.nodeResults || {});
       if (d.viewport) setViewport(d.viewport);
       setLoaded(true);
     }).catch(() => setLoaded(true));
@@ -684,7 +944,8 @@ function Flow() {
       ws.onopen = () => { setWsOnline(true); keepAlive = setInterval(() => ws.readyState === 1 && ws.send('ping'), 20000); };
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
-        if (msg.type === 'snapshot') setResults(msg.results || {});
+        if (msg.type === 'snapshot') { setResults(msg.results || {}); setNodeResults(msg.nodeResults || {}); }
+        if (msg.type === 'node') setNodeResults((r) => ({ ...r, [msg.nodeId]: msg.result }));
         if (msg.type === 'status') setResults((r) => ({ ...r, [msg.edgeId]: msg.result }));
       };
       ws.onclose = () => { setWsOnline(false); clearInterval(keepAlive); if (!closed) retry = setTimeout(connect, 2000); };
@@ -719,7 +980,7 @@ function Flow() {
   const runFlow = async () => {
     if (run) return;
     const order = executionOrder(nodes, edges);
-    if (!order.length) { alert('Nenhuma conexão com tipo de teste configurado (ping, tcp ou http).'); return; }
+    if (!order.length) { alert('Nenhuma conexão com tipo de teste configurado (ping, tcp, http, cURL ou executar).'); return; }
 
     // 1) pausa os monitoramentos contínuos ativos (as flags das conexões não são alteradas,
     //    então ao retomar voltam exatamente os que estavam ativos)
@@ -742,7 +1003,7 @@ function Flow() {
       try {
         result = await fetch('/api/check', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ edge: order[i], nodes }),
+          body: JSON.stringify({ edge: order[i], nodes, edges }),
         }).then((r) => r.json());
       } catch (err) {
         result = { status: 'error', label: 'ERRO', detail: String(err) };
@@ -904,7 +1165,7 @@ function Flow() {
     const edge = {
       ...params, id: uid('e'), type: 'status',
       // destino que não é equipamento (sticky, forma, imagem…) não recebe teste
-      data: { label: '', check: { enabled: false, type: target?.type === 'device' ? suggestCheck(target?.data.kind) : 'none', interval: 10, timeout: 3 } },
+      data: { label: '', check: { enabled: false, type: target?.type === 'device' ? suggestCheck(target?.data.kind, target?.data) : 'none', interval: 10, timeout: 3 } },
     };
     setEdges((eds) => addEdge(edge, eds));
     setSelected({ type: 'edge', id: edge.id });
@@ -946,7 +1207,7 @@ function Flow() {
     setResults((r) => ({ ...r, [edge.id]: undefined }));
     const res = await fetch('/api/check', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ edge, nodes }),
+      body: JSON.stringify({ edge, nodes, edges }),
     }).then((r) => r.json());
     setResults((r) => ({ ...r, [edge.id]: res }));
   };
@@ -1035,11 +1296,11 @@ function Flow() {
               <//>`}
           <//>
         </main>
-        ${selNode?.type === 'device' && html`<${NodePanel} key=${selNode.id} node=${selNode}
+        ${selNode?.type === 'device' && html`<${NodePanel} key=${selNode.id} node=${selNode} nodes=${nodes} edges=${edges} nodeResult=${nodeResults[selNode.id]}
             onChange=${(p) => updateNode(selNode.id, p)} onDelete=${() => deleteNode(selNode.id)}
             onResizable=${(on) => setNodeResizable(selNode.id, on)}
             onDuplicate=${() => duplicateNode(selNode)} onClose=${() => setSelected(null)} />`}
-        ${selEdge && html`<${EdgePanel} key=${selEdge.id} edge=${selEdge} nodes=${nodes} result=${results[selEdge.id]}
+        ${selEdge && html`<${EdgePanel} key=${selEdge.id} edge=${selEdge} nodes=${nodes} edges=${edges} result=${results[selEdge.id]}
             onChange=${(p) => updateEdge(selEdge.id, p)} onTest=${() => testEdge(selEdge)}
             onDelete=${() => deleteEdge(selEdge.id)} onClose=${() => setSelected(null)} />`}
       </div>
