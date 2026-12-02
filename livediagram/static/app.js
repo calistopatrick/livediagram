@@ -5,7 +5,7 @@ import {
   BaseEdge, EdgeLabelRenderer, getBezierPath, getStraightPath, getSmoothStepPath, addEdge, useNodesState, useEdgesState,
   useReactFlow, ConnectionMode, NodeResizer, reconnectEdge, SelectionMode, BackgroundVariant, useViewport,
 } from '@xyflow/react';
-import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw, Clock, ChevronDown, ChevronRight, CalendarClock, Menu, MoreVertical, Minus, Maximize, Map as MapIcon, Pencil, Home, RadioTower, Link2 } from 'lucide-react';
+import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw, Clock, ChevronDown, ChevronRight, CalendarClock, Menu, MoreVertical, Minus, Maximize, Map as MapIcon, Pencil, Home, RadioTower, Link2, AlignCenterVertical, Scaling } from 'lucide-react';
 import htm from 'htm';
 import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isJavaScript, isCode, isPostgres, isRunnable, TRIGGER_KINDS } from './catalog.js';
 
@@ -452,6 +452,60 @@ function CommentNode({ id, data, selected }) {
     </div>`;
 }
 
+// ============================================================================
+// Guias de alinhamento (estilo Miro): ao arrastar um elemento, mostra linhas
+// tracejadas quando bordas ou centro ficam alinhados com outro e "gruda" nele.
+// ============================================================================
+const nodeBox = (n, pos) => {
+  const x = (pos || n.position).x, y = (pos || n.position).y;
+  const w = n.measured?.width ?? n.width ?? 0, h = n.measured?.height ?? n.height ?? 0;
+  return { l: x, r: x + w, cx: x + w / 2, t: y, b: y + h, cy: y + h / 2, w, h };
+};
+function alignGuides(change, nodes, zoom) {
+  const node = nodes.find((n) => n.id === change.id);
+  if (!node || !change.position) return null;
+  const a = nodeBox(node, change.position);
+  const limit = 6 / Math.max(zoom, 0.05);            // 6 px na tela, em qualquer zoom
+  let bestV = { d: limit, x: null, shift: 0, kind: '' }, bestH = { d: limit, y: null, shift: 0, kind: '' };
+  const visible = (n) => n.id !== node.id && !n.selected && !n.hidden && n.type !== 'comment' && n.type !== 'draw';
+  const vs = [];
+  const hs = [];
+  for (const n of nodes) {
+    if (!visible(n)) continue;
+    const b = nodeBox(n);
+    if (!b.w || !b.h) continue;
+    // linhas verticais (x): bordas e centro
+    for (const [ax, kind] of [[a.l, 'l'], [a.cx, 'cx'], [a.r, 'r']]) {
+      for (const bx of (kind === 'cx' ? [b.cx] : [b.l, b.r])) {
+        const d = Math.abs(ax - bx);
+        if (d < bestV.d) bestV = { d, x: bx, shift: bx - ax, kind };
+      }
+    }
+    // linhas horizontais (y)
+    for (const [ay, kind] of [[a.t, 't'], [a.cy, 'cy'], [a.b, 'b']]) {
+      for (const by of (kind === 'cy' ? [b.cy] : [b.t, b.b])) {
+        const d = Math.abs(ay - by);
+        if (d < bestH.d) bestH = { d, y: by, shift: by - ay, kind };
+      }
+    }
+    vs.push(b); hs.push(b);
+  }
+  if (bestV.x === null && bestH.y === null) return { v: null, h: null, position: change.position };
+  return {
+    v: bestV.x, h: bestH.y,
+    position: { x: change.position.x + (bestV.x !== null ? bestV.shift : 0), y: change.position.y + (bestH.y !== null ? bestH.shift : 0) },
+  };
+}
+
+function GuideLines({ v, h }) {
+  const { x, y, zoom } = useViewport();
+  if (v === null && h === null) return null;
+  return html`<svg className="guide-lines">
+    ${v !== null && html`<line x1=${v * zoom + x} x2=${v * zoom + x} y1="0" y2="100%" />`}
+    ${h !== null && html`<line y1=${h * zoom + y} y2=${h * zoom + y} x1="0" x2="100%" />`}
+  </svg>`;
+}
+
 const nodeTypes = { device: DeviceNode, condition: ConditionNode, comment: CommentNode, ...boardNodeTypes };
 const edgeTypes = { status: StatusEdge };
 
@@ -603,11 +657,13 @@ function BoardHeader({ board, onRename, onAction }) {
   </div>`;
 }
 
-function ZoomBar({ showMap, setShowMap }) {
+function ZoomBar({ showMap, setShowMap, snapGuides, setSnapGuides }) {
   const { zoomIn, zoomOut, fitView } = useReactFlow();
   const { zoom } = useViewport();
   return html`<div className="zoom-card">
     <button className=${'zc-btn' + (showMap ? ' on' : '')} title=${showMap ? 'Ocultar minimapa' : 'Mostrar minimapa'} onClick=${() => setShowMap(!showMap)}><${MapIcon} size=${17} /></button>
+    <button className=${'zc-btn' + (snapGuides ? ' on' : '')} title=${snapGuides ? 'Guias de alinhamento: ligadas (segure Alt para soltar livre)' : 'Guias de alinhamento: desligadas'}
+      onClick=${() => setSnapGuides(!snapGuides)}><${AlignCenterVertical} size=${17} /></button>
     <button className="zc-btn" title="Ajustar à tela" onClick=${() => fitView({ padding: 0.15, duration: 300 })}><${Maximize} size=${17} /></button>
     <span className="zc-sep"></span>
     <button className="zc-btn" title="Diminuir zoom" onClick=${() => zoomOut({ duration: 150 })}><${Minus} size=${17} /></button>
@@ -1104,7 +1160,41 @@ function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChan
     </div>`;
 }
 
-function ConditionPanel({ node, nodes, getLastResult, onChange, onDelete, onDuplicate, onClose }) {
+// Largura / altura de um elemento (imagem mantém a proporção)
+function SizeControl({ node, onSize, keepRatio, src }) {
+  const w = Math.round(node.width ?? node.measured?.width ?? 160);
+  const h = Math.round(node.height ?? node.measured?.height ?? 100);
+  const ratio = h ? w / h : 1;
+  const [natural, setNatural] = useState(null);
+  useEffect(() => {
+    if (!src) return;
+    const img = new Image();
+    img.onload = () => setNatural({ w: img.naturalWidth, h: img.naturalHeight });
+    img.src = src;
+  }, [src]);
+  const setW = (nw) => { nw = Math.max(20, Math.min(2000, Number(nw) || 20)); onSize(nw, keepRatio ? Math.round(nw / ratio) : h); };
+  const setH = (nh) => { nh = Math.max(20, Math.min(2000, Number(nh) || 20)); onSize(keepRatio ? Math.round(nh * ratio) : w, nh); };
+  const fitNatural = () => {
+    if (!natural) return;
+    const s = Math.min(1, 480 / Math.max(natural.w, natural.h));
+    onSize(Math.round(natural.w * s), Math.round(natural.h * s));
+  };
+  return html`<div className="size-ctl">
+    <div className="size-head"><${Scaling} size=${14} /> Tamanho <span className="muted">${keepRatio ? '(mantém a proporção)' : ''}</span></div>
+    <input type="range" min="20" max="800" step="2" value=${Math.min(w, 800)} onInput=${(e) => setW(e.target.value)} />
+    <div className="row">
+      <label>Largura<input type="number" value=${w} onChange=${(e) => setW(e.target.value)} /></label>
+      <label>Altura<input type="number" value=${h} onChange=${(e) => setH(e.target.value)} /></label>
+    </div>
+    <div className="size-presets">
+      ${[['P', 60], ['M', 120], ['G', 220]].map(([l, v]) => html`<button key=${l} type="button" className="btn" onClick=${() => setW(v)}>${l}</button>`)}
+      ${keepRatio && natural && html`<button type="button" className="btn" onClick=${fitNatural} title="Proporção original da imagem">Original</button>`}
+    </div>
+    <div className="hint">Também dá para arrastar as alças (quadradinhos) nas bordas do elemento selecionado.</div>
+  </div>`;
+}
+
+function ConditionPanel({ node, nodes, getLastResult, onChange, onSize, onDelete, onDuplicate, onClose }) {
   const d = node.data;
   const set = (k) => (v) => onChange({ [k]: v });
   const rules = d.rules || [];
@@ -1184,13 +1274,15 @@ function ConditionPanel({ node, nodes, getLastResult, onChange, onDelete, onDupl
           <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" ref=${fileRef} style=${{ display: 'none' }}
             onChange=${(e) => { upload(e.target.files[0]); e.target.value = ''; }} />
           ${d.src && html`<img className="cond-preview" src=${d.src} alt="" />`}
+          <${SizeControl} node=${node} onSize=${onSize} keepRatio=${true} src=${d.src} />
           <button type="button" className="btn" onClick=${() => fileRef.current.click()} disabled=${uploading}>
             <${ImagePlus} size=${14} /> ${uploading ? 'Enviando…' : d.src ? 'Trocar imagem' : 'Escolher imagem'}</button>
           <div className="hint">Dica: arraste o elemento para cima do nó (ex.: em cima da API de envio) e ajuste o tamanho pelas bordas.</div>
         <//>` : html`<${React.Fragment}>
           <label>Texto<textarea rows="3" value=${d.text || ''} onChange=${(e) => set('text')(e.target.value)} placeholder="✅ Mensagem enviada!" /></label>
+          <${SizeControl} node=${node} onSize=${onSize} keepRatio=${false} />
           <div className="row">
-            <label>Tamanho<input type="number" value=${d.fontSize || 18} onChange=${(e) => set('fontSize')(e.target.value)} /></label>
+            <label>Fonte<input type="number" value=${d.fontSize || 18} onChange=${(e) => set('fontSize')(e.target.value)} /></label>
             <label>Cor<input type="color" value=${d.textColor || '#0f172a'} onInput=${(e) => set('textColor')(e.target.value)} /></label>
             <label>Fundo<input type="color" value=${d.bg || '#ffffff'} onInput=${(e) => set('bg')(e.target.value)} /></label>
           </div>
@@ -1478,7 +1570,32 @@ function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
 // Aplicação
 // ============================================================================
 function Flow() {
-  const [nodes, setNodes, onNodesChange] = useNodesState([]);
+  const [nodes, setNodes, onNodesChangeBase] = useNodesState([]);
+  const [guides, setGuides] = useState({ v: null, h: null });
+  const nodesRef = useRef([]);
+  nodesRef.current = nodes;
+  const [snapGuides, setSnapGuides] = useState(() => { try { return localStorage.getItem('ld-guides') !== '0'; } catch { return true; } });
+  useEffect(() => { try { localStorage.setItem('ld-guides', snapGuides ? '1' : '0'); } catch { /* sem storage */ } }, [snapGuides]);
+  const onNodesChange = useCallback((changes) => {
+    // arrastando UM elemento → guias de alinhamento + encaixe (Alt desliga temporariamente)
+    const drag = changes.length === 1 && changes[0].type === 'position' && changes[0].dragging && changes[0].position;
+    if (drag && snapGuides && !window.__altDown) {
+      const res = alignGuides(changes[0], nodesRef.current, window.__ldZoom || 1);
+      if (res) {
+        changes = [{ ...changes[0], position: res.position }];
+        setGuides((g) => (g.v === res.v && g.h === res.h ? g : { v: res.v, h: res.h }));
+      }
+    } else {
+      // ao soltar: mantém o encaixe da guia (senão a grade puxaria de volta)
+      const drop = changes.length === 1 && changes[0].type === 'position' && changes[0].dragging === false && changes[0].position;
+      if (drop && snapGuides && !window.__altDown) {
+        const res = alignGuides(changes[0], nodesRef.current, window.__ldZoom || 1);
+        if (res) changes = [{ ...changes[0], position: res.position }];
+      }
+      setGuides((g) => (g.v === null && g.h === null ? g : { v: null, h: null }));
+    }
+    onNodesChangeBase(changes);
+  }, [onNodesChangeBase, snapGuides]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
   const [results, setResults] = useState({});
   const [nodeResults, setNodeResults] = useState({});
@@ -1499,6 +1616,13 @@ function Flow() {
   const [run, setRun] = useState(null); // execução manual: { phase, steps, paused, startedAt, finishedAt }
   const cancelRun = useRef(false);
   const { screenToFlowPosition, setViewport, getViewport } = useReactFlow();
+  useEffect(() => {
+    const down = (e) => { if (e.key === 'Alt') window.__altDown = true; };
+    const up = (e) => { if (e.key === 'Alt') window.__altDown = false; };
+    window.addEventListener('keydown', down); window.addEventListener('keyup', up);
+    window.addEventListener('blur', () => { window.__altDown = false; });
+    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
+  }, []);
   const wrapper = useRef(null);
   const fileInput = useRef(null);
 
@@ -2010,7 +2134,8 @@ function Flow() {
             panActivationKeyCode="Space" onPaneContextMenu=${(e) => e.preventDefault()}
             elevateNodesOnSelect=${false}
             onNodesDelete=${() => setSelected(null)} onEdgesDelete=${() => setSelected(null)}
-            onMoveEnd=${() => loaded && save()}
+            onMove=${(_, vp) => { window.__ldZoom = vp.zoom; }}
+            onMoveEnd=${(_, vp) => { window.__ldZoom = vp.zoom; if (loaded) save(); }}
             nodeTypes=${nodeTypes} edgeTypes=${edgeTypes}
             connectionMode=${ConnectionMode.Loose}
             defaultEdgeOptions=${{ type: 'status' }}
@@ -2021,6 +2146,7 @@ function Flow() {
             proOptions=${{ hideAttribution: true }}
           >
             <${Background} variant=${BackgroundVariant.Lines} gap=${24} lineWidth=${1} color="#e4e4e7" />
+            <${GuideLines} v=${guides.v} h=${guides.h} />
             ${showMap && html`<${MiniMap} pannable zoomable className="minimap" nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : n.type === 'condition' ? '#c4b5fd' : n.type === 'comment' ? '#fbbf24' : boardMiniColor(n))} position="bottom-right" />`}
             <${Panel} position="top-left" className="float-panel">
               <${BoardHeader} board=${board} onRename=${renameBoard} onAction=${boardAction} />
@@ -2041,7 +2167,7 @@ function Flow() {
                 ${me && html`<${UserMenu} me=${me} onOpen=${setModal} />`}
               </div>
             <//>
-            <${Panel} position="bottom-right" className="float-panel"><${ZoomBar} showMap=${showMap} setShowMap=${setShowMap} /><//>
+            <${Panel} position="bottom-right" className="float-panel"><${ZoomBar} showMap=${showMap} setShowMap=${setShowMap} snapGuides=${snapGuides} setSnapGuides=${setSnapGuides} /><//>
             ${run && html`<${Panel} position="top-right" className="run-wrap">
               <${RunPanel} run=${run} edges=${edges} nodes=${nodes} onOk=${finishRun}
                 onStop=${() => { cancelRun.current = true; }} onSelect=${(st) => setSelected({ type: st.kind, id: st.id })} />
@@ -2059,6 +2185,7 @@ function Flow() {
         ${modal === 'password' && html`<${PasswordModal} onClose=${() => setModal(null)} />`}
         ${selNode?.type === 'condition' && html`<${ConditionPanel} key=${selNode.id} node=${selNode} nodes=${nodes}
             getLastResult=${lastResultFor} onChange=${(p) => updateNode(selNode.id, p)}
+            onSize=${(w, h) => setNodes((nds) => nds.map((n) => (n.id === selNode.id ? { ...n, width: w, height: h, style: { ...(n.style || {}), width: w, height: h } } : n)))}
             onDelete=${() => deleteNode(selNode.id)} onDuplicate=${() => duplicateNode(selNode)} onClose=${() => setSelected(null)} />`}
         ${selNode?.type === 'device' && html`<${NodePanel} key=${selNode.id} node=${selNode} nodes=${nodes} edges=${edges} nodeResult=${nodeResults[selNode.id]}
             trigger=${triggers[selNode.id]} onTrigTick=${() => setTrigTick((t) => t + 1)}

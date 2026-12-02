@@ -153,6 +153,13 @@ O nó **JavaScript** (seção Linguagens) executa código com o Node.js instalad
 Igual ao Python: `ctx.token`, `ctx.rows`… trazem as variáveis dos nós anteriores e `output = {...}` passa valores adiante.
 Pode usar `await` (ex.: `await fetch(url)`) e `require`.
 
+## Guias de alinhamento e tamanho
+
+Ao arrastar um elemento aparecem **linhas tracejadas** quando as bordas ou o centro ficam alinhados com outro elemento,
+e ele encaixa na posição (como no Miro). Segure `Alt` para soltar livre; o botão de guias na barra de zoom liga/desliga.
+Imagens, condições, stickies e formas têm alças nos cantos para redimensionar; no painel da Condição há também
+largura/altura, tamanhos P/M/G e *Original* (proporção da imagem).
+
 ## Seleção
 
 Arraste no espaço vazio para selecionar vários elementos (ou `Shift`+clique) e mova todos juntos.

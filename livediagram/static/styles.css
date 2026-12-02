@@ -503,3 +503,19 @@ main.canvas { container-type: inline-size; }
 .sched-note.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
 .panel-body > .seg { flex: none; align-self: stretch; }
 .panel-body > .seg .seg-btn { flex: 1; }
+
+/* ---------------- Guias de alinhamento ---------------- */
+.guide-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 6; overflow: visible; }
+.guide-lines line { stroke: #1a1a2e; stroke-width: 1; stroke-dasharray: 5 4; opacity: .75; shape-rendering: crispEdges; }
+
+/* ---------------- Redimensionar: alças mais visíveis ---------------- */
+.react-flow__resize-control.handle { width: 10px !important; height: 10px !important; border-radius: 2px; background: #fff !important; border: 1.5px solid #4f46e5 !important; }
+.cond-edit .react-flow__resize-control.handle { border-color: #7c3aed !important; z-index: 30; }
+.cond-edit.selected .cond-badge { z-index: 10; }
+.size-ctl { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fafafa; flex: none; }
+.size-head { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #334155; }
+.size-head .muted { font-weight: 400; color: #94a3b8; }
+.size-ctl input[type=range] { width: 100%; accent-color: #7c3aed; }
+.size-presets { display: flex; gap: 6px; } .size-presets .btn { flex: 1; }
+/* as alças de redimensionar também têm a classe "handle": nunca podem ficar invisíveis */
+.react-flow__resize-control.handle { opacity: 1 !important; }
