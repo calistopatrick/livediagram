@@ -4,7 +4,7 @@
 import {
   Server, Monitor, Cpu, Container, Ship, Router, ShieldCheck, Split, Cloud,
   Webhook, Boxes, Globe, ArrowRightLeft, Zap, Database, Waves, Layers, Warehouse,
-  HardDrive, Workflow, Code, User, Smartphone, Terminal, GitBranch, RadioTower, CalendarClock,
+  HardDrive, Workflow, Code, User, Smartphone, Terminal, GitBranch, RadioTower, CalendarClock, FolderArchive,
 } from 'lucide-react';
 
 const ENV = { key: 'env', label: 'Ambiente', type: 'select', options: ['', 'Produção', 'Homologação', 'Desenvolvimento', 'Teste'] };
@@ -147,6 +147,13 @@ export const KINDS = {
     fields: [{ key: 'tech', label: 'Tipo', type: 'select', options: ['', 'NAS', 'SAN', 'File Share (SMB/NFS)', 'Blob Storage', 'S3', 'Backup'] }, IP, { key: 'capacity', label: 'Capacidade' }],
     subtitle: (d) => [d.tech, d.capacity].filter(Boolean).join(' · '),
   },
+  // Repositório: guarda os arquivos exportados pelo nó anterior (ex.: Python → equipe.txt) e lista para baixar.
+  // Campos configurados no painel próprio (pasta, copiar/mover, retenção).
+  repository: {
+    name: 'Repositório de arquivos', icon: FolderArchive, color: '#b45309', fields: [],
+    subtitle: (d) => (d.folder ? d.folder.split(/[\\/]/).filter(Boolean).slice(-2).join('/') : 'repositorio/' + (d.label || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w.-]+/g, '-'))
+      + (d.mode === 'list' ? ' · só lista' : d.mode === 'move' ? ' · move' : ''),
+  },
   pipeline: {
     name: 'Pipeline / ETL', icon: Workflow, color: '#d946ef',
     fields: [{ key: 'tool', label: 'Ferramenta', type: 'select', options: ['', 'Airflow', 'Azure Data Factory', 'AWS Glue', 'dbt', 'NiFi', 'Fivetran', 'Airbyte', 'Databricks Workflows'] },
@@ -220,7 +227,7 @@ export const SIDEBAR = [
     { kind: 'database', label: 'SQL Server', defaults: { engine: 'SQL Server', port: 1433 } },
     { kind: 'database', label: 'MongoDB', defaults: { engine: 'MongoDB', port: 27017 } },
     { kind: 'database', label: 'Redis', defaults: { engine: 'Redis', port: 6379 } },
-    { kind: 'datalake' }, { kind: 'databricks' }, { kind: 'warehouse' }, { kind: 'pipeline' }, { kind: 'storage' },
+    { kind: 'repository' }, { kind: 'datalake' }, { kind: 'databricks' }, { kind: 'warehouse' }, { kind: 'pipeline' }, { kind: 'storage' },
   ] },
   { title: 'Linguagens', items: ['Python', 'JavaScript', 'Java', 'Node.js', 'TypeScript', 'Go', 'C#', 'Scala', 'SQL', 'Rust']
       .map((lang) => ({ kind: 'language', label: lang, defaults: { language: lang } }))
@@ -239,7 +246,8 @@ export const isPython = (d = {}) => ['language', 'script'].includes(d.kind) && (
 export const isPostgres = (d = {}) => d.kind === 'database' && ['postgresql', 'postgres'].includes((d.engine || '').toLowerCase());
 export const isJavaScript = (d = {}) => ['language', 'script'].includes(d.kind) && ['javascript', 'node.js', 'nodejs', 'node', 'js'].includes((d.language || '').trim().toLowerCase());
 export const isCode = (d) => isPython(d) || isJavaScript(d);
-export const isRunnable = (d) => isCode(d) || isPostgres(d);
+export const isRepository = (d = {}) => d.kind === 'repository';
+export const isRunnable = (d) => isCode(d) || isPostgres(d) || isRepository(d);
 
 // Sugere o tipo de teste ao conectar, conforme o destino
 export const TRIGGER_KINDS = ['webhook', 'schedule'];
@@ -247,7 +255,7 @@ export const TRIGGER_KINDS = ['webhook', 'schedule'];
 export function suggestCheck(kind, data = {}, sourceKind = '') {
   // ligação saindo de um gatilho (Webhook / Agendador) só indica a ordem: sem teste
   if (TRIGGER_KINDS.includes(sourceKind) || TRIGGER_KINDS.includes(kind)) return 'none';
-  if (isCode({ ...data, kind })) return 'run';
+  if (isCode({ ...data, kind }) || kind === 'repository') return 'run';
   if (['api', 'web', 'service', 'function', 'databricks', 'warehouse', 'kubernetes', 'pipeline'].includes(kind)) return 'http';
   if (['database', 'queue'].includes(kind)) return 'tcp';
   return 'ping';

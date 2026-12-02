@@ -4,10 +4,10 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Plus, Home, Star, Search, Activity, LayoutGrid, List, MoreHorizontal, Pencil, Copy, Trash2, ExternalLink,
-  FileUp, LayoutTemplate, UserPlus, X,
+  FileUp, LayoutTemplate, UserPlus, X, FolderOpen, Users, Share2, LogOut, Eye, Shield,
 } from 'lucide-react';
 import htm from 'htm';
-import { avatarColor, initials, apiSend, PasswordModal, UsersModal, UserMenu } from './account.js';
+import { avatarColor, initials, apiSend, PasswordModal, UsersModal, UserMenu, ShareModal, ROLE_LABEL } from './account.js';
 
 const html = htm.bind(React.createElement);
 
@@ -70,14 +70,18 @@ function BoardMenu({ board, onAction }) {
   }, []);
   const item = (id, icon, label, danger) => html`<button className=${danger ? 'danger' : ''}
     onClick=${(e) => { e.stopPropagation(); setOpen(false); onAction(id, board); }}>${icon} ${label}</button>`;
+  const canEdit = ['owner', 'edit', 'admin'].includes(board.access);
+  const shared = board.access === 'edit' || board.access === 'view';
   return html`<div className="row-menu" ref=${ref} onClick=${(e) => e.stopPropagation()}>
     <button className="icon-round" title="Mais opções" onClick=${() => setOpen(!open)}><${MoreHorizontal} size=${18} /></button>
     ${open && html`<div className="pop-menu">
       ${item('open', html`<${ExternalLink} size=${15} />`, 'Abrir')}
-      ${item('rename', html`<${Pencil} size=${15} />`, 'Renomear')}
-      ${item('duplicate', html`<${Copy} size=${15} />`, 'Duplicar')}
+      ${item('share', html`<${Share2} size=${15} />`, 'Compartilhar')}
+      ${canEdit && item('rename', html`<${Pencil} size=${15} />`, 'Renomear')}
+      ${item('duplicate', html`<${Copy} size=${15} />`, shared ? 'Duplicar para Meus projetos' : 'Duplicar')}
       <span className="menu-sep"></span>
-      ${item('delete', html`<${Trash2} size=${15} />`, 'Excluir', true)}
+      ${shared ? item('leave', html`<${LogOut} size=${15} />`, 'Sair do quadro', true)
+        : item('delete', html`<${Trash2} size=${15} />`, 'Excluir', true)}
     </div>`}
   </div>`;
 }
@@ -85,7 +89,8 @@ function BoardMenu({ board, onAction }) {
 function HomeApp() {
   const [me, setMe] = useState(null);
   const [boards, setBoards] = useState(null);
-  const [view, setView] = useState('home');             // 'home' | 'starred'
+  const [view, setView] = useState(() => (['mine', 'shared', 'starred', 'all'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home'));
+  const [shareFor, setShareFor] = useState(null);
   const [layout, setLayout] = useState(() => { try { return localStorage.getItem('ld-home-layout') || 'list'; } catch { return 'list'; } });
   const [q, setQ] = useState('');
   const [modal, setModal] = useState(null);
@@ -101,6 +106,7 @@ function HomeApp() {
     load();
   }, []);
   useEffect(() => { try { localStorage.setItem('ld-home-layout', layout); } catch { /* sem storage */ } }, [layout]);
+  useEffect(() => { history.replaceState(null, '', view === 'home' ? '/' : `#${view}`); }, [view]);
   useEffect(() => {
     const close = (e) => { if (newRef.current && !newRef.current.contains(e.target)) setNewMenu(false); };
     window.addEventListener('pointerdown', close);
@@ -132,6 +138,10 @@ function HomeApp() {
       if (n?.trim()) { await apiSend('PATCH', `/api/boards/${b.id}`, { name: n.trim() }).catch((e) => alert(e.message)); load(); }
     }
     if (id === 'duplicate') { await apiSend('POST', `/api/boards/${b.id}/duplicate`).catch((e) => alert(e.message)); load(); }
+    if (id === 'share') setShareFor(b);
+    if (id === 'leave' && confirm(`Sair do quadro "${b.name}"? Ele some de Projetos compartilhados até ${b.owner} compartilhar de novo.`)) {
+      await apiSend('POST', `/api/boards/${b.id}/leave`).catch((e) => alert(e.message)); load();
+    }
     if (id === 'delete' && confirm(`Excluir o quadro "${b.name}"? Não dá para desfazer.`)) {
       await apiSend('DELETE', `/api/boards/${b.id}`).catch((e) => alert(e.message)); load();
     }
@@ -141,10 +151,25 @@ function HomeApp() {
     await apiSend('PATCH', `/api/boards/${b.id}`, { starred: !b.starred }).catch(() => load());
   };
 
+  // Pastas: Meus projetos (sou o dono) · Projetos compartilhados (alguém compartilhou comigo)
+  const inView = (b, v) => (v === 'mine' ? b.access === 'owner'
+    : v === 'shared' ? b.access === 'edit' || b.access === 'view'
+      : v === 'all' ? true
+        : v === 'starred' ? b.starred && b.access !== 'admin'
+          : b.access !== 'admin');
+  const count = (v) => (boards || []).filter((b) => inView(b, v)).length;
   const shown = useMemo(() => {
     const query = q.trim().toLowerCase();
-    return (boards || []).filter((b) => (view !== 'starred' || b.starred) && (!query || b.name.toLowerCase().includes(query) || b.owner.toLowerCase().includes(query)));
+    return (boards || []).filter((b) => inView(b, view) && (!query || b.name.toLowerCase().includes(query) || b.owner.toLowerCase().includes(query)));
   }, [boards, q, view]);
+  const TITLES = { starred: 'Favoritos', mine: 'Meus projetos', shared: 'Projetos compartilhados comigo', all: 'Todos os quadros (administrador)' };
+  const EMPTY = { starred: 'Nenhum favorito ainda.', mine: 'Você ainda não criou quadros.', shared: 'Ninguém compartilhou um quadro com você ainda.', all: 'Nenhum quadro.' };
+  const accessTag = (b) => (b.access === 'edit' || b.access === 'view'
+    ? html`<span className=${'acc-tag ' + b.access}>${b.access === 'view' ? html`<${Eye} size=${11} />` : html`<${Pencil} size=${11} />`} ${ROLE_LABEL[b.access]}</span>`
+    : b.access === 'admin' ? html`<span className="acc-tag admin"><${Shield} size=${11} /> Admin</span>`
+      : b.shares?.length ? html`<span className="acc-tag shared" title=${b.shares.map((p) => `${p.name} – ${ROLE_LABEL[p.role]}`).join('\n')}>
+          <${Users} size=${11} /> ${b.shares.length} pessoa(s)</span>` : null);
+  const online = (b) => (b.online > 0 ? html`<span className="live-dot" title=${`${b.online} pessoa(s) com o quadro aberto agora`}></span>` : null);
   const firstName = (me?.name || '').split(' ')[0];
 
   return html`<div className="home">
@@ -166,6 +191,15 @@ function HomeApp() {
         <button className=${view === 'home' ? 'on' : ''} onClick=${() => setView('home')}><${Home} size=${17} /> Início</button>
         <button className=${view === 'starred' ? 'on' : ''} onClick=${() => setView('starred')}><${Star} size=${17} /> Favoritos</button>
         <button onClick=${() => { setView('home'); searchRef.current?.focus(); }}><${Search} size=${17} /> Buscar</button>
+      </nav>
+      <div className="hs-sep"></div>
+      <div className="hs-label">Pastas</div>
+      <nav className="hs-nav">
+        <button className=${view === 'mine' ? 'on' : ''} onClick=${() => setView('mine')}><${FolderOpen} size=${17} /> Meus projetos
+          ${boards && html`<span className="hs-count">${count('mine')}</span>`}</button>
+        <button className=${view === 'shared' ? 'on' : ''} onClick=${() => setView('shared')}><${Users} size=${17} /> Projetos compartilhados
+          ${boards && html`<span className="hs-count">${count('shared')}</span>`}</button>
+        ${me?.role === 'admin' && html`<button className=${view === 'all' ? 'on' : ''} onClick=${() => setView('all')}><${Shield} size=${17} /> Todos (admin)</button>`}
       </nav>
       <div className="hs-sep"></div>
       <div className="hs-label">Favoritos</div>
@@ -193,7 +227,7 @@ function HomeApp() {
         ${q && html`<button className="icon-round" onClick=${() => setQ('')} title="Limpar"><${X} size=${16} /></button>`}
       </label>
 
-      ${view === 'home' && !q && html`<section className="start-card">
+      ${(view === 'home' || view === 'mine') && !q && html`<section className="start-card">
         <h2>Começar algo novo</h2>
         <div className="tpl-row">
           ${TEMPLATES.map((t) => html`<button key=${t.id || 'blank'} className="tpl" onClick=${() => create(t.id)} disabled=${busy}>
@@ -205,7 +239,7 @@ function HomeApp() {
 
       <section className="recents">
         <div className="rc-head">
-          <h2>${view === 'starred' ? 'Favoritos' : q ? `Resultados para "${q}"` : 'Voltar aos recentes'}</h2>
+          <h2>${q ? `Resultados para "${q}"` : TITLES[view] || 'Voltar aos recentes'}</h2>
           <div className="seg-mini">
             <button className=${layout === 'grid' ? 'on' : ''} title="Grade" onClick=${() => setLayout('grid')}><${LayoutGrid} size=${16} /></button>
             <button className=${layout === 'list' ? 'on' : ''} title="Lista" onClick=${() => setLayout('list')}><${List} size=${16} /></button>
@@ -213,14 +247,15 @@ function HomeApp() {
         </div>
         ${boards === null ? html`<p className="muted-text">Carregando…</p>`
           : shown.length === 0 ? html`<div className="empty-state">
-              ${view === 'starred' ? 'Nenhum favorito ainda.' : q ? 'Nenhum quadro encontrado.' : 'Você ainda não tem quadros.'}
-              ${!q && view === 'home' && html`<button className="dark-btn" onClick=${() => create('')}><${Plus} size=${16} /> Criar o primeiro quadro</button>`}
+              ${q ? 'Nenhum quadro encontrado.' : EMPTY[view] || 'Você ainda não tem quadros.'}
+              ${view === 'shared' && !q && html`<p className="muted-text">Quando alguém usar <b>Compartilhar</b> em um quadro com o seu e-mail, ele aparece aqui.</p>`}
+              ${!q && (view === 'home' || view === 'mine') && html`<button className="dark-btn" onClick=${() => create('')}><${Plus} size=${16} /> Criar o primeiro quadro</button>`}
             </div>`
           : layout === 'list' ? html`<div className="rc-table">
               <div className="rc-row rc-th"><span>Nome</span><span>Componentes</span><span>Última abertura</span><span>Dono</span><span></span></div>
               ${shown.map((b) => html`<div key=${b.id} className="rc-row" onClick=${() => { location.href = `/board/${b.id}`; }}>
-                <span className="rc-name"><span className="b-icon" style=${{ background: b.color }}></span>
-                  <span><b>${b.name}</b><small>${b.updatedBy ? `Modificado por ${b.updatedBy}` : 'Sem alterações'} · ${when(b.updated)}</small></span></span>
+                <span className="rc-name"><span className="b-icon" style=${{ background: b.color }}>${online(b)}</span>
+                  <span><b>${b.name} ${accessTag(b)}</b><small>${b.updatedBy ? `Modificado por ${b.updatedBy}` : 'Sem alterações'} · ${when(b.updated)}</small></span></span>
                 <span className="muted">${b.nodes}</span>
                 <span className="muted">${when(b.opened)}</span>
                 <span className="muted">${b.owner}</span>
@@ -233,7 +268,8 @@ function HomeApp() {
             </div>`
           : html`<div className="rc-grid">
               ${shown.map((b) => html`<div key=${b.id} className="rc-card" onClick=${() => { location.href = `/board/${b.id}`; }}>
-                <div className="rc-thumb" style=${{ '--c': b.color }}><span className="b-icon big" style=${{ background: b.color }}></span></div>
+                <div className="rc-thumb" style=${{ '--c': b.color }}><span className="b-icon big" style=${{ background: b.color }}>${online(b)}</span>
+                  ${accessTag(b) && html`<span className="rc-thumb-tag">${accessTag(b)}</span>`}</div>
                 <div className="rc-card-foot">
                   <span><b>${b.name}</b><small>${b.owner} · ${when(b.opened || b.updated)}</small></span>
                   <button className=${'icon-round star' + (b.starred ? ' on' : '')} onClick=${(e) => { e.stopPropagation(); toggleStar(b); }}>
@@ -248,6 +284,7 @@ function HomeApp() {
     <input type="file" accept=".json" ref=${fileRef} style=${{ display: 'none' }} onChange=${(e) => { importFile(e.target.files[0]); e.target.value = ''; }} />
     ${modal === 'users' && me && html`<${UsersModal} me=${me} onClose=${() => setModal(null)} />`}
     ${modal === 'password' && html`<${PasswordModal} onClose=${() => setModal(null)} />`}
+    ${shareFor && html`<${ShareModal} boardId=${shareFor.id} onClose=${() => setShareFor(null)} onChanged=${load} />`}
   </div>`;
 }
 

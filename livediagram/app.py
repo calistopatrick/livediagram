@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 import boards
+import repository
 import scheduler
 from auth import COOKIE, Auth
 from checks import _result, build_curl, run_check
@@ -52,6 +53,8 @@ class State:
         self.running: set[str] = set()         # testes em andamento
         self.signatures: dict[str, str] = {}   # edge_id -> config do teste (detecta mudanças)
         self.clients: set[WebSocket] = set()
+        self.client_info: dict[WebSocket, dict] = {}   # ws -> {cid, user, bid, access}
+        self._save_timers: dict[str, asyncio.TimerHandle] = {}
         self.paused_until: float = 0.0          # monitoramento contínuo pausado (execução manual)
         # variáveis produzidas pelos nós (token do login, output do Python, linha da query).
         # Ficam só em memória – nunca são gravadas no diagram.json.
@@ -70,10 +73,13 @@ class State:
     def reindex(self) -> None:
         self.node_map: dict[str, dict] = {}
         self.node_board: dict[str, str] = {}
+        self.edge_board: dict[str, str] = {}
         for bid, d in self.boards.items():
             for n in d.get("nodes", []):
                 self.node_map[n["id"]] = n
                 self.node_board[n["id"]] = bid
+            for e in d.get("edges", []):
+                self.edge_board[e["id"]] = bid
 
     def all_nodes(self) -> list[dict]:
         return [n for d in self.boards.values() for n in d.get("nodes", [])]
@@ -84,15 +90,48 @@ class State:
     def save(self, bid: str) -> None:
         boards.save_diagram(bid, self.boards[bid])
 
-    async def broadcast(self, message: dict) -> None:
+    def save_soon(self, bid: str, delay: float = 0.8) -> None:
+        """Grava o quadro no disco logo depois de uma rajada de alterações (arrastar, digitar…)."""
+        t = self._save_timers.pop(bid, None)
+        if t:
+            t.cancel()
+        loop = asyncio.get_running_loop()
+        self._save_timers[bid] = loop.call_later(delay, lambda: (self._save_timers.pop(bid, None),
+                                                                  bid in self.boards and self.save(bid)))
+
+    def flush_saves(self) -> None:
+        for bid, t in list(self._save_timers.items()):
+            t.cancel()
+            if bid in self.boards:
+                self.save(bid)
+        self._save_timers.clear()
+
+    def board_of(self, message: dict) -> str | None:
+        if message.get("bid"):
+            return message["bid"]
+        if message.get("edgeId"):
+            return self.edge_board.get(message["edgeId"])
+        if message.get("nodeId"):
+            return self.node_board.get(message["nodeId"])
+        return None
+
+    async def broadcast(self, message: dict, bid: str | None = None, exclude: WebSocket | None = None) -> None:
+        """Envia para os navegadores. Mensagens de um quadro vão só para quem está com ele aberto."""
+        bid = bid or self.board_of(message)
         dead = []
         for ws in list(self.clients):
+            if ws is exclude:
+                continue
+            info = self.client_info.get(ws) or {}
+            if bid and info.get("bid") != bid:
+                continue
             try:
                 await ws.send_json(message)
             except Exception:  # noqa: BLE001
                 dead.append(ws)
         for ws in dead:
             self.clients.discard(ws)
+            self.client_info.pop(ws, None)
 
 
 state = State()
@@ -125,8 +164,12 @@ def is_javascript(node: dict | None) -> bool:
         "javascript", "node.js", "nodejs", "node", "js")
 
 
+def is_repository(node: dict | None) -> bool:
+    return ndata(node).get("kind") == "repository"
+
+
 def is_runnable(node: dict | None) -> bool:
-    return is_python(node) or is_javascript(node) or is_postgres(node)
+    return is_python(node) or is_javascript(node) or is_postgres(node) or is_repository(node)
 
 
 def node_label(node: dict | None) -> str:
@@ -503,8 +546,10 @@ async def run_node(node: dict, ctx: Ctx) -> dict:
             result = _result("error", "VARIÁVEL?", detail="Não encontrei: " + ", ".join("{{" + m + "}}" for m in missing))
         else:
             result = await run_postgres(render(cfg, values))
+    elif is_repository(node):
+        result = await run_repository(node, ctx)
     else:
-        result = _result("error", "NÃO EXECUTÁVEL", detail="Somente nós Python, JavaScript e PostgreSQL podem ser executados.")
+        result = _result("error", "NÃO EXECUTÁVEL", detail="Somente nós Python, JavaScript, PostgreSQL e Repositório podem ser executados.")
 
     if result.get("status") == "online":
         store_vars(nid, result.get("vars") or {})
@@ -512,6 +557,25 @@ async def run_node(node: dict, ctx: Ctx) -> dict:
     state.node_results[nid] = result
     await state.broadcast({"type": "node", "nodeId": nid, "result": result})
     return result
+
+
+async def run_repository(node: dict, ctx: Ctx) -> dict:
+    """Repositório de arquivos: pega os arquivos informados pelos nós anteriores e guarda na pasta."""
+    ups = []
+    for up_id in ctx.upstream(node["id"])[1:]:                 # mais próximo → mais distante
+        cur = cached_vars(up_id, fresh_only=False)
+        if cur:
+            ups.append((node_label(ctx.nodes.get(up_id)), cur))
+    try:
+        r = await asyncio.to_thread(repository.run, node, ups)
+    except Exception as exc:  # noqa: BLE001
+        return _result("error", "REPO ERRO", detail=f"{type(exc).__name__}: {exc}")
+    res = _result(r["status"], r["label"], latency=r.get("elapsed"), detail=r["detail"])
+    res.update(vars=r.get("vars") or {}, folder=r.get("folder"), saved=r.get("saved") or [])
+    if r.get("listing"):
+        res["files"] = r["listing"]["files"][:30]
+        res["totalFiles"] = r["listing"]["total"]
+    return res
 
 
 async def monitor_loop() -> None:
@@ -557,6 +621,8 @@ def node_action(node: dict | None) -> str | None:
         return "run" if (d.get("code") or "").strip() else None
     if is_postgres(node):
         return "run" if (d.get("query") or "").strip() else None
+    if is_repository(node):
+        return "run"
     if d.get("kind") not in HTTP_KINDS:
         return None
     r = d.get("request") or {}
@@ -617,8 +683,10 @@ def downstream(start: str, edges: list) -> set[str]:
     return seen
 
 
-async def run_flow(bid: str, target: str = "flow") -> dict:
-    """Executa um quadro: o fluxo inteiro, só o que vem depois de um nó ('from:<id>') ou um único nó ('<id>')."""
+async def run_flow(bid: str, target: str = "flow", source: dict | None = None) -> dict:
+    """Executa um quadro: o fluxo inteiro, só o que vem depois de um nó ('from:<id>') ou um único nó ('<id>').
+    Com `source` (agendador/webhook) cada passo é transmitido aos navegadores com o quadro aberto,
+    que mostram a mesma animação do botão "Executar fluxo"."""
     ctx = Ctx.from_state()
     d = state.boards.get(bid) or {}
     nodes, edges = d.get("nodes", []), d.get("edges", [])
@@ -635,7 +703,16 @@ async def run_flow(bid: str, target: str = "flow") -> dict:
         plan = execution_plan(nodes, edges)
     edges_by_id = {e["id"]: e for e in d.get("edges", [])}
     steps, start = [], time.time()
-    for st in plan:
+    run_id = uuid.uuid4().hex[:12]
+    announce = source is not None and bool(plan)
+
+    async def tell(**msg) -> None:
+        if announce:
+            await state.broadcast({"type": "flow", "bid": bid, "runId": run_id, **msg}, bid=bid)
+
+    await tell(phase="start", source=source, steps=[{k: st[k] for k in ("kind", "id", "action") if k in st} for st in plan])
+    for index, st in enumerate(plan):
+        await tell(phase="step", index=index, state="running")
         try:
             if st["kind"] == "edge":
                 edge = edges_by_id[st["id"]]
@@ -649,12 +726,15 @@ async def run_flow(bid: str, target: str = "flow") -> dict:
         except Exception as exc:  # noqa: BLE001
             res, name = _result("error", "ERRO", detail=f"{type(exc).__name__}: {exc}"), st["id"]
         steps.append({"name": name, "status": res.get("status"), "label": res.get("label"), "detail": (res.get("detail") or "")[:300]})
+        await tell(phase="step", index=index, state="done", result=public_result(res))
     counts = {k: sum(1 for x in steps if x["status"] == k) for k in ("online", "warning")}
     fail = len(steps) - counts["online"] - counts["warning"]
     status = "none" if not steps else "error" if fail else "warning" if counts["warning"] else "online"
     summary = (f"{counts['online']} ok" + (f" · {counts['warning']} atenção" if counts["warning"] else "")
                + (f" · {fail} falha(s)" if fail else "")) if steps else "nada para executar"
-    return {"at": start, "duration": round(time.time() - start, 2), "status": status, "summary": summary, "steps": steps}
+    out = {"at": start, "duration": round(time.time() - start, 2), "status": status, "summary": summary, "steps": steps}
+    await tell(phase="end", status=status, summary=summary, duration=out["duration"])
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -690,7 +770,8 @@ class Triggers:
         self.running.add(node_id)
         await state.broadcast({"type": "schedules"})
         try:
-            res = await run_flow(bid, f"from:{node_id}" if how != "flow" else "flow")
+            source = {"kind": ndata(node).get("kind"), "nodeId": node_id, "label": node_label(node)}
+            res = await run_flow(bid, f"from:{node_id}" if how != "flow" else "flow", source=source)
         except Exception as exc:  # noqa: BLE001
             res = {"at": time.time(), "duration": 0, "status": "error", "summary": f"erro: {exc}", "steps": []}
         finally:
@@ -745,6 +826,7 @@ async def lifespan(_: FastAPI):
     yield
     for t in tasks:
         t.cancel()
+    state.flush_saves()
 
 
 app = FastAPI(title="Live Diagram", lifespan=lifespan)
@@ -891,15 +973,18 @@ async def auth_del_user(request: Request, email: str):
 # Agendador / Webhook – API
 # --------------------------------------------------------------------------- #
 @app.get("/api/triggers")
-async def get_triggers():
-    return triggers.status()
+async def get_triggers(request: Request):
+    me = request.state.user
+    return {nid: v for nid, v in triggers.status().items() if access_of(state.node_board.get(nid), me)}
 
 
 @app.post("/api/triggers/{nid}/run")
-async def run_trigger_now(nid: str):
+async def run_trigger_now(request: Request, nid: str):
     node = state.node_map.get(nid)
     if not node:
         return JSONResponse({"error": "Salve o quadro antes de executar (aguarde 1 segundo)."}, status_code=404)
+    if not can_edit(access_of(state.node_board.get(nid), request.state.user)):
+        return JSONResponse({"error": "Você tem acesso só de visualização a este quadro."}, status_code=403)
     asyncio.create_task(triggers.fire(nid, ndata(node).get("target") or ndata(node).get("onReceive") or "downstream"))
     return {"ok": True}
 
@@ -944,24 +1029,66 @@ async def home():
 
 
 @app.get("/board/{bid}")
-async def board_page(bid: str):
-    if bid not in state.index:
+async def board_page(request: Request, bid: str):
+    if not access_of(bid, request.state.user):
         return RedirectResponse("/", status_code=303)
     return FileResponse(STATIC_DIR / "index.html")
 
 
 # --------------------------------------------------------------------------- #
-# Quadros
+# Quadros e compartilhamento
+#   meta["owner"]  → e-mail do dono ("Meus projetos")
+#   meta["shares"] → {e-mail: "view" | "edit"}  ("Projetos compartilhados")
 # --------------------------------------------------------------------------- #
+ROLE_NAMES = {"owner": "Dono", "edit": "Pode editar", "view": "Pode visualizar", "admin": "Administrador"}
+
+
+def access_of(bid: str | None, user: dict | None) -> str | None:
+    """'owner' | 'edit' | 'view' | 'admin' (administrador fora do quadro) | None (sem acesso)."""
+    meta = state.index.get(bid or "")
+    if not meta or not user:
+        return None
+    email = user["email"]
+    if not meta.get("owner") or meta["owner"] == email:
+        return "owner"
+    role = (meta.get("shares") or {}).get(email)
+    if role in ("edit", "view"):
+        return role
+    return "admin" if user.get("role") == "admin" else None
+
+
+def can_edit(access: str | None) -> bool:
+    return access in ("owner", "edit", "admin")
+
+
+def denied(access: str | None, need: str = "view") -> JSONResponse | None:
+    if not access:
+        return JSONResponse({"error": "Quadro não encontrado ou sem acesso."}, status_code=404)
+    if need == "edit" and not can_edit(access):
+        return JSONResponse({"error": "Você tem acesso só de visualização a este quadro."}, status_code=403)
+    if need == "owner" and access not in ("owner", "admin"):
+        return JSONResponse({"error": "Só o dono do quadro ou um administrador pode fazer isso."}, status_code=403)
+    return None
+
+
+def user_brief(email: str) -> dict:
+    u = auth.users.get(email) or {}
+    return {"email": email, "name": u.get("name") or email}
+
+
 def board_public(meta: dict, me: dict) -> dict:
     d = state.boards.get(meta["id"], {})
     owner = auth.users.get(meta.get("owner") or "", {})
     by = auth.users.get(meta.get("updatedBy") or "", {})
+    shares = meta.get("shares") or {}
     return {"id": meta["id"], "name": meta["name"], "color": meta.get("color"),
             "owner": owner.get("name") or "—", "ownerEmail": meta.get("owner") or "",
             "updated": meta.get("updated"), "updatedBy": by.get("name") or "",
             "created": meta.get("created"), "opened": (meta.get("opened") or {}).get(me["email"]),
             "starred": me["email"] in (meta.get("starred") or []),
+            "access": access_of(meta["id"], me),
+            "shares": [{**user_brief(e), "role": r} for e, r in shares.items() if e in auth.users],
+            "online": len({(i.get("user") or {}).get("email") for i in state.client_info.values() if i.get("bid") == meta["id"]}),
             "nodes": sum(1 for n in d.get("nodes", []) if n.get("type") == "device")}
 
 
@@ -979,8 +1106,8 @@ def _touch(bid: str, me: dict, opened: bool = False, changed: bool = False) -> N
 @app.get("/api/boards")
 async def list_boards(request: Request):
     me = request.state.user
-    return sorted((board_public(m, me) for m in state.index.values()),
-                  key=lambda b: max(b["opened"] or 0, b["updated"] or 0), reverse=True)
+    out = [board_public(m, me) for m in state.index.values() if access_of(m["id"], me)]
+    return sorted(out, key=lambda b: max(b["opened"] or 0, b["updated"] or 0), reverse=True)
 
 
 @app.post("/api/boards")
@@ -991,7 +1118,8 @@ async def create_board(request: Request, payload: dict):
     now = time.time()
     color = boards.ICON_COLORS[len(state.index) % len(boards.ICON_COLORS)]
     state.index[bid] = {"id": bid, "name": (payload.get("name") or "Quadro sem título").strip()[:120], "owner": me["email"],
-                        "created": now, "updated": now, "updatedBy": me["email"], "color": color, "starred": [], "opened": {}}
+                        "created": now, "updated": now, "updatedBy": me["email"], "color": color, "starred": [], "opened": {},
+                        "shares": {}}
     state.boards[bid] = {"nodes": tpl["nodes"], "edges": tpl["edges"], "viewport": None}
     state.save(bid)
     boards.save_index(state.index)
@@ -1002,12 +1130,16 @@ async def create_board(request: Request, payload: dict):
 @app.patch("/api/boards/{bid}")
 async def update_board(request: Request, bid: str, payload: dict):
     me = request.state.user
-    meta = state.index.get(bid)
-    if not meta:
-        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
+    acc = access_of(bid, me)
+    if "name" in payload and (err := denied(acc, "edit")):
+        return err
+    if err := denied(acc):
+        return err
+    meta = state.index[bid]
     if "name" in payload and (payload["name"] or "").strip():
         meta["name"] = payload["name"].strip()[:120]
         meta["updated"], meta["updatedBy"] = time.time(), me["email"]
+        await state.broadcast({"type": "board", "bid": bid, "name": meta["name"]}, bid=bid)
     if "starred" in payload:
         stars = set(meta.get("starred") or [])
         stars.add(me["email"]) if payload["starred"] else stars.discard(me["email"])
@@ -1019,8 +1151,8 @@ async def update_board(request: Request, bid: str, payload: dict):
 @app.post("/api/boards/{bid}/duplicate")
 async def duplicate_board(request: Request, bid: str):
     me = request.state.user
-    if bid not in state.index:
-        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
+    if err := denied(access_of(bid, me)):
+        return err
     src = json.loads(json.dumps(state.boards[bid]))
     # ids novos para não misturar resultados/variáveis com o original
     remap = {n["id"]: boards.new_id("n") for n in src.get("nodes", [])}
@@ -1036,7 +1168,8 @@ async def duplicate_board(request: Request, bid: str):
     nid = boards.new_id()
     now = time.time()
     state.index[nid] = {**state.index[bid], "id": nid, "name": f"{state.index[bid]['name']} (cópia)", "owner": me["email"],
-                        "created": now, "updated": now, "updatedBy": me["email"], "starred": [], "opened": {}}
+                        "created": now, "updated": now, "updatedBy": me["email"], "starred": [], "opened": {},
+                        "shares": {}, "views": {}}
     state.boards[nid] = json.loads(txt)
     state.save(nid)
     boards.save_index(state.index)
@@ -1047,51 +1180,227 @@ async def duplicate_board(request: Request, bid: str):
 @app.delete("/api/boards/{bid}")
 async def delete_board(request: Request, bid: str):
     me = request.state.user
-    meta = state.index.get(bid)
-    if not meta:
+    if bid not in state.index:
         return {"ok": True}
-    if meta.get("owner") and meta["owner"] != me["email"] and me.get("role") != "admin":
-        return JSONResponse({"error": "Só o dono do quadro ou um administrador pode excluir."}, status_code=403)
+    if err := denied(access_of(bid, me), "owner"):
+        return err
     state.index.pop(bid)
     state.boards.pop(bid, None)
     boards.save_index(state.index)
     boards.delete_files(bid)
     state.reindex()
+    await state.broadcast({"type": "access", "bid": bid, "email": "*", "access": None}, bid=bid)
     return {"ok": True}
+
+
+@app.post("/api/boards/{bid}/leave")
+async def leave_board(request: Request, bid: str):
+    """Tira um quadro compartilhado da sua lista (remove o seu acesso)."""
+    me = request.state.user
+    meta = state.index.get(bid)
+    if meta and (meta.get("shares") or {}).pop(me["email"], None):
+        boards.save_index(state.index)
+        await broadcast_presence(bid)
+    return {"ok": True}
+
+
+@app.get("/api/users/directory")
+async def users_directory(request: Request):
+    """Pessoas com conta (para escolher com quem compartilhar)."""
+    return [{"name": u["name"], "email": u["email"]} for u in auth.list_users()]
+
+
+@app.get("/api/boards/{bid}/shares")
+async def get_shares(request: Request, bid: str):
+    me = request.state.user
+    acc = access_of(bid, me)
+    if err := denied(acc):
+        return err
+    meta = state.index[bid]
+    online = {(i.get("user") or {}).get("email") for i in state.client_info.values() if i.get("bid") == bid}
+    people = [{**user_brief(e), "role": r, "online": e in online}
+              for e, r in sorted((meta.get("shares") or {}).items()) if e in auth.users]
+    return {"owner": {**user_brief(meta.get("owner") or ""), "online": meta.get("owner") in online},
+            "shares": people, "access": acc, "canManage": can_edit(acc), "board": meta["name"]}
+
+
+@app.post("/api/boards/{bid}/shares")
+async def set_share(request: Request, bid: str, payload: dict):
+    """Convida / muda a permissão / remove. payload: {email, role: 'view' | 'edit' | ''}."""
+    me = request.state.user
+    if err := denied(access_of(bid, me), "edit"):
+        return err
+    meta = state.index[bid]
+    email = (payload.get("email") or "").strip().lower()
+    role = payload.get("role") or ""
+    if email not in auth.users:
+        return JSONResponse({"error": "Não existe conta com esse e-mail. Um administrador cria a conta em Usuários."}, status_code=400)
+    if email == meta.get("owner"):
+        return JSONResponse({"error": "Essa pessoa é a dona do quadro."}, status_code=400)
+    if role not in ("view", "edit", ""):
+        return JSONResponse({"error": "Permissão inválida."}, status_code=400)
+    shares = meta.setdefault("shares", {})
+    if role:
+        shares[email] = role
+    else:
+        shares.pop(email, None)
+    boards.save_index(state.index)
+    await state.broadcast({"type": "access", "bid": bid, "email": email, "access": role or None}, bid=bid)
+    for info in state.client_info.values():          # quem perdeu o acesso sai do quadro na hora
+        if info.get("bid") == bid and info["user"]["email"] == email:
+            info["access"] = role or None
+            if not role:
+                info["bid"] = None
+    if not role:
+        await broadcast_presence(bid)
+    return await get_shares(request, bid)
 
 
 @app.get("/api/boards/{bid}/diagram")
 async def get_diagram(request: Request, bid: str):
-    if bid not in state.index:
-        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
-    _touch(bid, request.state.user, opened=True)
+    me = request.state.user
+    if err := denied(access_of(bid, me)):
+        return err
+    _touch(bid, me, opened=True)
     d = state.boards[bid]
     ids = {n["id"] for n in d.get("nodes", [])}
     eids = {e["id"] for e in d.get("edges", [])}
-    return {**d, "board": board_public(state.index[bid], request.state.user),
+    view = (state.index[bid].get("views") or {}).get(me["email"]) or d.get("viewport")
+    return {**d, "viewport": view, "board": board_public(state.index[bid], me),
             "results": {k: v for k, v in state.results.items() if k in eids},
             "nodeResults": {k: v for k, v in state.node_results.items() if k in ids}}
 
 
-@app.put("/api/boards/{bid}/diagram")
-async def put_diagram(request: Request, bid: str, diagram: dict):
-    if bid not in state.index:
-        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
-    new = {"nodes": diagram.get("nodes", []), "edges": diagram.get("edges", []), "viewport": diagram.get("viewport")}
-    changed = json.dumps({k: new[k] for k in ("nodes", "edges")}, sort_keys=True) != \
-        json.dumps({k: state.boards[bid].get(k, []) for k in ("nodes", "edges")}, sort_keys=True)
-    state.boards[bid] = new
+def _after_change(bid: str, me: dict) -> None:
     # se a configuração de teste de uma conexão mudou, testa de novo imediatamente
-    for edge in new["edges"]:
+    for edge in state.boards[bid].get("edges", []):
         sig = json.dumps((edge.get("data") or {}).get("check"), sort_keys=True)
         if state.signatures.get(edge["id"]) != sig:
             state.signatures[edge["id"]] = sig
             state.last_run[edge["id"]] = 0
-    state.save(bid)
     state.reindex()
+    meta = state.index[bid]
+    if time.time() - (meta.get("updated") or 0) > 5 or meta.get("updatedBy") != me["email"]:
+        _touch(bid, me, changed=True)          # grava o índice no máx. a cada 5 s durante a edição
+    else:
+        meta["updated"] = time.time()
+
+
+def apply_patch(bid: str, patch: dict, me: dict) -> dict:
+    """Aplica só o que mudou (nós/conexões incluídos, alterados ou apagados).
+    Duas pessoas mexendo em elementos diferentes não sobrescrevem uma à outra."""
+    d = state.boards[bid]
+    out: dict = {}
+    for key in ("nodes", "edges"):
+        part = patch.get(key) or {}
+        items = d.setdefault(key, [])
+        dels = {i for i in part.get("del") or [] if isinstance(i, str)}
+        puts = [x for x in part.get("put") or [] if isinstance(x, dict) and isinstance(x.get("id"), str)]
+        if not dels and not puts:
+            continue
+        if dels:
+            items[:] = [x for x in items if x.get("id") not in dels]
+        pos = {x["id"]: i for i, x in enumerate(items)}
+        for it in puts:
+            if it["id"] in pos:
+                items[pos[it["id"]]] = it
+            else:
+                pos[it["id"]] = len(items)
+                items.append(it)
+        out[key] = {"put": puts, "del": sorted(dels)}
+    if isinstance(patch.get("viewport"), dict):
+        state.index[bid].setdefault("views", {})[me["email"]] = patch["viewport"]
+        d["viewport"] = patch["viewport"]
+        if not out:
+            boards.save_index(state.index)
+    if out:
+        _after_change(bid, me)
+    state.save_soon(bid)
+    return out
+
+
+@app.post("/api/boards/{bid}/patch")
+async def patch_diagram(request: Request, bid: str, patch: dict):
+    """Mesma coisa que a mensagem 'patch' do WebSocket (usado quando o WebSocket está desconectado)."""
+    me = request.state.user
+    if err := denied(access_of(bid, me), "edit"):
+        return err
+    changed = apply_patch(bid, patch, me)
     if changed:
-        _touch(bid, request.state.user, changed=True)
+        cid = request.headers.get("x-client-id")
+        exclude = next((ws for ws, i in state.client_info.items() if i.get("cid") == cid), None)
+        await state.broadcast({"type": "patch", "bid": bid, "from": cid, "by": me["name"], **changed}, bid=bid, exclude=exclude)
     return {"ok": True}
+
+
+@app.put("/api/boards/{bid}/diagram")
+async def put_diagram(request: Request, bid: str, diagram: dict):
+    """Substitui o quadro inteiro (importar .json)."""
+    me = request.state.user
+    if err := denied(access_of(bid, me), "edit"):
+        return err
+    new = {"nodes": diagram.get("nodes", []), "edges": diagram.get("edges", []), "viewport": diagram.get("viewport")}
+    changed = json.dumps({k: new[k] for k in ("nodes", "edges")}, sort_keys=True) != \
+        json.dumps({k: state.boards[bid].get(k, []) for k in ("nodes", "edges")}, sort_keys=True)
+    state.boards[bid] = new
+    state.save(bid)
+    if changed:
+        _after_change(bid, me)
+        await state.broadcast({"type": "diagram", "bid": bid, "nodes": new["nodes"], "edges": new["edges"], "by": me["name"]}, bid=bid)
+    else:
+        state.reindex()
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- #
+# Repositório de arquivos (nó)
+# --------------------------------------------------------------------------- #
+def _repo_node(request: Request, nid: str, need: str = "view"):
+    node = state.node_map.get(nid)
+    if not node or not is_repository(node):
+        return None, JSONResponse({"error": "Repositório não encontrado (aguarde 1 segundo para o quadro salvar)."}, status_code=404)
+    return node, denied(access_of(state.node_board.get(nid), request.state.user), need)
+
+
+@app.get("/api/repo/{nid}/files")
+async def repo_files(request: Request, nid: str):
+    node, err = _repo_node(request, nid)
+    return err or await asyncio.to_thread(repository.list_files, node)
+
+
+@app.get("/api/repo/{nid}/download")
+async def repo_download(request: Request, nid: str, name: str):
+    node, err = _repo_node(request, nid)
+    if err:
+        return err
+    path = repository.safe_path(node, name)
+    if not path:
+        return JSONResponse({"error": "Arquivo não encontrado."}, status_code=404)
+    return FileResponse(path, filename=path.name)
+
+
+@app.delete("/api/repo/{nid}/files")
+async def repo_delete(request: Request, nid: str, name: str):
+    node, err = _repo_node(request, nid, "edit")
+    if err:
+        return err
+    path = repository.safe_path(node, name)
+    if not path:
+        return JSONResponse({"error": "Arquivo não encontrado."}, status_code=404)
+    path.unlink()
+    return await asyncio.to_thread(repository.list_files, node)
+
+
+@app.post("/api/repo/{nid}/open")
+async def repo_open(request: Request, nid: str):
+    """Abre a pasta no Explorer do computador onde o app.py roda."""
+    node, err = _repo_node(request, nid, "edit")
+    if err:
+        return err
+    try:
+        return {"ok": True, "folder": await asyncio.to_thread(repository.open_folder, node)}
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": f"Não consegui abrir a pasta: {exc}"}, status_code=500)
 
 
 @app.post("/api/check")
@@ -1192,21 +1501,84 @@ async def set_monitor(payload: dict):
     return {"paused": state.paused}
 
 
+def presence(bid: str) -> list[dict]:
+    seen, out = set(), []
+    for info in state.client_info.values():
+        if info.get("bid") != bid or info["cid"] in seen:
+            continue
+        seen.add(info["cid"])
+        out.append({"cid": info["cid"], "name": info["user"]["name"], "email": info["user"]["email"], "access": info.get("access")})
+    return out
+
+
+async def broadcast_presence(bid: str) -> None:
+    await state.broadcast({"type": "presence", "bid": bid, "users": presence(bid)}, bid=bid)
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    if not auth.user_for(ws.cookies.get(COOKIE)):
+    """Status ao vivo + colaboração (como no Miro):
+       join   → entra em um quadro (recebe os resultados e quem está online)
+       patch  → alterações no quadro, repassadas a quem está com ele aberto
+       cursor → posição do mouse / seleção, repassada aos outros"""
+    user = auth.user_for(ws.cookies.get(COOKIE))
+    if not user:
         await ws.close(code=4401)
         return
     await ws.accept()
+    info = {"cid": uuid.uuid4().hex[:10], "user": user, "bid": None, "access": None}
     state.clients.add(ws)
-    await ws.send_json({"type": "snapshot", "results": state.results, "nodeResults": state.node_results})
+    state.client_info[ws] = info
     try:
         while True:
-            await ws.receive_text()  # mantém a conexão aberta (ping do cliente)
+            text = await ws.receive_text()
+            if text == "ping":
+                continue
+            try:
+                msg = json.loads(text)
+            except ValueError:
+                continue
+            kind, bid = msg.get("type"), msg.get("bid")
+            if kind == "join":
+                acc = access_of(bid, user)
+                if not acc:
+                    await ws.send_json({"type": "access", "bid": bid, "email": user["email"], "access": None})
+                    continue
+                old = info["bid"]
+                info.update(bid=bid, access=acc, cid=str(msg.get("cid") or info["cid"])[:40])
+                d = state.boards.get(bid) or {}
+                ids = {n["id"] for n in d.get("nodes", [])}
+                eids = {e["id"] for e in d.get("edges", [])}
+                await ws.send_json({"type": "snapshot", "bid": bid, "you": info["cid"], "access": acc,
+                                    "results": {k: v for k, v in state.results.items() if k in eids},
+                                    "nodeResults": {k: v for k, v in state.node_results.items() if k in ids}})
+                if old and old != bid:
+                    await broadcast_presence(old)
+                await broadcast_presence(bid)
+            elif kind == "patch" and bid and bid == info["bid"]:
+                acc = access_of(bid, user)
+                info["access"] = acc
+                if not can_edit(acc):
+                    await ws.send_json({"type": "error", "bid": bid, "error": "Você tem acesso só de visualização a este quadro."})
+                    continue
+                changed = apply_patch(bid, msg, user)
+                if changed:
+                    await state.broadcast({"type": "patch", "bid": bid, "from": info["cid"], "by": user["name"], **changed},
+                                          bid=bid, exclude=ws)
+            elif kind == "cursor" and info["bid"]:
+                await state.broadcast({"type": "cursor", "bid": info["bid"], "cid": info["cid"], "name": user["name"],
+                                       "email": user["email"], "x": msg.get("x"), "y": msg.get("y"),
+                                       "sel": (msg.get("sel") or [])[:50]}, bid=info["bid"], exclude=ws)
     except WebSocketDisconnect:
         pass
     finally:
         state.clients.discard(ws)
+        state.client_info.pop(ws, None)
+        if info["bid"]:
+            try:
+                await broadcast_presence(info["bid"])
+            except Exception:  # noqa: BLE001
+                pass
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

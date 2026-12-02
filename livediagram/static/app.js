@@ -5,13 +5,13 @@ import {
   BaseEdge, EdgeLabelRenderer, getBezierPath, getStraightPath, getSmoothStepPath, addEdge, useNodesState, useEdgesState,
   useReactFlow, ConnectionMode, NodeResizer, reconnectEdge, SelectionMode, BackgroundVariant, useViewport,
 } from '@xyflow/react';
-import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw, Clock, ChevronDown, ChevronRight, CalendarClock, Menu, MoreVertical, Minus, Maximize, Map as MapIcon, Pencil, Home, RadioTower, Link2, AlignCenterVertical, Scaling } from 'lucide-react';
+import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw, Clock, ChevronDown, ChevronRight, CalendarClock, Menu, MoreVertical, Minus, Maximize, Map as MapIcon, Pencil, Home, RadioTower, Link2, AlignCenterVertical, Scaling, Share2, FolderOpen, FolderArchive } from 'lucide-react';
 import htm from 'htm';
-import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isJavaScript, isCode, isPostgres, isRunnable, TRIGGER_KINDS } from './catalog.js';
+import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isJavaScript, isCode, isPostgres, isRunnable, isRepository, TRIGGER_KINDS } from './catalog.js';
 
 const BOARD_ID = decodeURIComponent(location.pathname.split('/')[2] || '');
 import { boardNodeTypes, createBoardNode, boardMiniColor, BoardTools, PenOverlay } from './board.js';
-import { initials, avatarColor, Modal, apiSend, PasswordModal, UsersModal, UserMenu } from './account.js';
+import { initials, avatarColor, Modal, apiSend, PasswordModal, UsersModal, UserMenu, ShareModal, PresenceStack, ROLE_LABEL } from './account.js';
 
 const html = htm.bind(React.createElement);
 
@@ -42,6 +42,55 @@ const STATUS_TEXT = {
 
 const newToken = () => Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) => 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 56]).join('');
 const uid = (p) => `${p}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+// ---------------------------------------------------------------------------
+// Colaboração em tempo real: cada aba envia só o que mudou (nós/conexões) e
+// recebe as alterações dos outros. Mesma base é usada pelo desfazer/refazer.
+// ---------------------------------------------------------------------------
+const CLIENT_ID = uid('tab');
+// JSON com chaves em ordem (para comparar elementos sem falso "mudou")
+const stableStr = (v) => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x)
+  ? Object.keys(x).sort().reduce((o, k) => { o[k] = x[k]; return o; }, {}) : x));
+// campos que são só da tela de quem está mexendo (seleção, arrasto, medida)
+const cleanEl = ({ selected: _s, dragging: _d, measured: _m, resizing: _r, ...rest }) => rest;
+const elStr = (x) => stableStr(cleanEl(x));
+const syncable = (n) => !(n.type === 'comment' && !(n.data?.messages || []).length);   // comentário ainda vazio fica só local
+const mapOf = (nds, eds) => ({ n: new Map(nds.filter(syncable).map((x) => [x.id, elStr(x)])), e: new Map(eds.map((x) => [x.id, elStr(x)])) });
+function changesBetween(a, b) {
+  const out = { n: [], e: [] };
+  let any = false;
+  for (const k of ['n', 'e']) {
+    for (const id of new Set([...a[k].keys(), ...b[k].keys()])) {
+      const x = a[k].get(id) ?? null, y = b[k].get(id) ?? null;
+      if (x !== y) { out[k].push([id, x, y]); any = true; }
+    }
+  }
+  return any ? out : null;
+}
+// aplica uma lista de [id, antes, depois] (idx 1 = antes / desfazer, 2 = depois / refazer)
+function applyEls(list, changes, idx) {
+  const next = list.slice();
+  for (const ch of changes) {
+    const i = next.findIndex((x) => x.id === ch[0]);
+    if (ch[idx] === null) { if (i >= 0) next.splice(i, 1); continue; }
+    const obj = JSON.parse(ch[idx]);
+    if (i >= 0) next[i] = { ...obj, measured: next[i].measured, selected: next[i].selected }; else next.push(obj);
+  }
+  return next;
+}
+// aplica a alteração recebida de outra pessoa (preserva seleção/medida locais)
+function mergeRemote(list, part) {
+  if (!part) return list;
+  const del = new Set(part.del || []);
+  const next = list.filter((x) => !del.has(x.id));
+  const idx = new Map(next.map((x, i) => [x.id, i]));
+  for (const it of part.put || []) {
+    const i = idx.get(it.id);
+    if (i !== undefined) { const old = next[i]; next[i] = { ...it, selected: old.selected, measured: old.measured, dragging: old.dragging }; }
+    else { idx.set(it.id, next.length); next.push(it); }
+  }
+  return next;
+}
 // Ícone do tipo; para linguagens mostra a sigla (Py, JS, Go...)
 function KindIcon({ kind, data, size }) {
   const abbr = kind === 'language' && LANGUAGE_ABBR[data?.language];
@@ -88,6 +137,7 @@ function producedVars(node) {
   const d = node?.data || {};
   if (isCode(d)) return ['(output do código)'];
   if (isPostgres(d)) return ['(colunas da 1ª linha)', 'rowcount'];
+  if (isRepository(d)) return ['arquivo', 'arquivos', 'pasta', 'total_arquivos'];
   if (!HTTP_KINDS.includes(d.kind)) return [];
   const names = (d.extract || []).map((r) => (r.name || '').trim()).filter(Boolean);
   if (d.autoToken !== false && looksLikeAuth(d) && !names.includes('token')) names.unshift('token');
@@ -98,7 +148,8 @@ function producedVars(node) {
 // Nó (ícone no diagrama)
 // ============================================================================
 function DeviceNode({ id, data, selected }) {
-  const { nodeStatus, nodeRun, triggers } = useContext(StatusCtx);
+  const { nodeStatus, nodeRun, triggers, remoteSel } = useContext(StatusCtx);
+  const others = remoteSel?.[id];
   const step = nodeRun?.[id];
   const def = KINDS[data.kind] || KINDS.server;
   const trig = data.kind === 'schedule' ? triggers?.[id] : null;
@@ -108,7 +159,9 @@ function DeviceNode({ id, data, selected }) {
     : def.subtitle ? def.subtitle(data) : '';
 
   return html`
-    <div className=${'device-node' + (selected ? ' selected' : '') + (data.resizable ? ' sized' : '')} style=${{ '--accent': color }}>
+    <div className=${'device-node' + (selected ? ' selected' : '') + (data.resizable ? ' sized' : '') + (others ? ' remote-sel' : '')}
+         style=${{ '--accent': color, '--remote': others?.[0]?.color }}>
+      ${others && html`<span className="remote-tag" style=${{ background: others[0].color }}>${others.map((o) => o.name).join(', ')}</span>`}
       ${data.resizable && html`<${NodeResizer} isVisible=${selected} minWidth=${160} minHeight=${56}
           color=${color} handleClassName="resize-handle" lineClassName="resize-line" />`}
       ${['Top', 'Right', 'Bottom', 'Left'].map((side) => html`
@@ -164,7 +217,7 @@ function nearestT(d, x, y) {
 }
 
 function StatusEdge({ id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data, selected }) {
-  const { results, selectEdge, runMap } = useContext(StatusCtx);
+  const { results, selectEdge, runMap, readOnly } = useContext(StatusCtx);
   const { setEdges, screenToFlowPosition } = useReactFlow();
   const st = data?.style || {};
   const sw = Number(st.width) || 2.2;
@@ -181,6 +234,7 @@ function StatusEdge({ id, sourceX, sourceY, targetX, targetY, sourcePosition, ta
   const onPointerDown = (e) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    if (readOnly) { selectEdge(id); return; }
     const startX = e.clientX, startY = e.clientY;
     let moved = false;
     const move = (ev) => {
@@ -618,7 +672,21 @@ function ToolsFlyout({ onAdd, onClose }) {
 // ============================================================================
 // Cartões flutuantes do quadro (estilo Miro): nome do quadro e zoom
 // ============================================================================
-function BoardHeader({ board, onRename, onAction }) {
+// Cursores das outras pessoas com o quadro aberto (posição no diagrama → tela)
+function CursorsLayer({ cursors }) {
+  const { x: vx, y: vy, zoom } = useViewport();
+  const list = Object.entries(cursors).filter(([, c]) => c.x != null && c.y != null);
+  if (!list.length) return null;
+  return html`<div className="cursors-layer">
+    ${list.map(([cid, c]) => html`<div key=${cid} className="remote-cursor"
+        style=${{ transform: `translate(${c.x * zoom + vx}px, ${c.y * zoom + vy}px)`, '--c': avatarColor(c.name) }}>
+      <svg width="18" height="20" viewBox="0 0 18 20"><path d="M1 1 L1 16 L5.5 12 L8.5 19 L11 18 L8 11 L14 11 Z" fill="var(--c)" stroke="white" strokeWidth="1.5" strokeLinejoin="round" /></svg>
+      <span>${(c.name || '').split(' ')[0]}</span>
+    </div>`)}
+  </div>`;
+}
+
+function BoardHeader({ board, onRename, onAction, canEdit }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(board?.name || '');
   const [menu, setMenu] = useState(false);
@@ -641,18 +709,21 @@ function BoardHeader({ board, onRename, onAction }) {
     ${editing
       ? html`<input className="bc-name-input" autoFocus value=${name} onChange=${(e) => setName(e.target.value)}
           onBlur=${commit} onKeyDown=${(e) => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') { setName(board?.name || ''); setEditing(false); } }} />`
-      : html`<span className="bc-name" title="Clique para renomear" onClick=${() => setEditing(true)}>${board?.name || 'Carregando…'}</span>`}
+      : html`<span className="bc-name" title=${canEdit ? 'Clique para renomear' : ''} onClick=${() => canEdit && setEditing(true)}>${board?.name || 'Carregando…'}</span>`}
+    ${board && !canEdit && html`<span className="ro-badge" title="Você pode ver o quadro e o status ao vivo, mas não alterar"><${Eye} size=${13} /> Somente visualização</span>`}
+    ${board && board.access !== 'owner' && canEdit && board.owner && html`<span className="shared-badge" title=${`Quadro de ${board.owner}`}>de ${board.owner.split(' ')[0]}</span>`}
     <button className="bc-btn" title="Mais opções" onClick=${() => setMenu(!menu)}><${MoreVertical} size=${18} /></button>
     ${menu && html`<div className="bc-menu">
-      ${item('rename', html`<${Pencil} size=${15} />`, 'Renomear')}
-      ${item('duplicate', html`<${Copy} size=${15} />`, 'Duplicar quadro')}
+      ${item('share', html`<${Share2} size=${15} />`, 'Compartilhar')}
+      ${canEdit && item('rename', html`<${Pencil} size=${15} />`, 'Renomear')}
+      ${item('duplicate', html`<${Copy} size=${15} />`, 'Duplicar quadro (cópia sua)')}
       <span className="menu-sep"></span>
       ${item('export', html`<${Download} size=${15} />`, 'Exportar (.json)')}
-      ${item('import', html`<${Upload} size=${15} />`, 'Importar (.json)')}
-      ${item('clear', html`<${Trash2} size=${15} />`, 'Limpar quadro')}
+      ${canEdit && item('import', html`<${Upload} size=${15} />`, 'Importar (.json)')}
+      ${canEdit && item('clear', html`<${Trash2} size=${15} />`, 'Limpar quadro')}
       <span className="menu-sep"></span>
       ${item('home', html`<${Home} size=${15} />`, 'Voltar para o início')}
-      ${item('delete', html`<${Trash2} size=${15} />`, 'Excluir quadro', true)}
+      ${['owner', 'admin'].includes(board?.access) && item('delete', html`<${Trash2} size=${15} />`, 'Excluir quadro', true)}
     </div>`}
   </div>`;
 }
@@ -1000,7 +1071,81 @@ function WebhookSection({ node, set, result, onTest, testing }) {
   <//>`;
 }
 
+// ============================================================================
+// Repositório de arquivos: pasta onde ficam os arquivos exportados pelo nó anterior
+// ============================================================================
+const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+const fmtDate = (ts) => new Date(ts * 1000).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+function RepositorySection({ node, set, result, upstream, readOnly }) {
+  const d = node.data;
+  const [list, setList] = useState(null);
+  const [err, setErr] = useState('');
+  const [q, setQ] = useState('');
+  const load = () => fetch(`/api/repo/${encodeURIComponent(node.id)}/files`).then((r) => r.json())
+    .then((x) => { if (x.error) { setErr(x.error); } else { setErr(''); setList(x); } })
+    .catch((e) => setErr(String(e)));
+  // recarrega quando muda a configuração (o servidor recebe a alteração em ~0,1 s) ou quando o nó executa
+  useEffect(() => { const t = setTimeout(load, 500); return () => clearTimeout(t); }, [node.id, d.folder, d.pattern, result?.checked_at]);
+  const remove = async (f) => {
+    if (!confirm(`Apagar "${f.name}" da pasta do repositório?`)) return;
+    try { setList(await apiSend('DELETE', `/api/repo/${encodeURIComponent(node.id)}/files?name=${encodeURIComponent(f.name)}`)); }
+    catch (e) { alert(e.message); }
+  };
+  const openFolder = () => apiSend('POST', `/api/repo/${encodeURIComponent(node.id)}/open`).catch((e) => alert(e.message));
+  const sources = upstream.filter((n) => isCode(n.data) || isPostgres(n.data) || HTTP_KINDS.includes(n.data.kind) || n.data.kind === 'webhook');
+  const files = (list?.files || []).filter((f) => !q || f.name.toLowerCase().includes(q.toLowerCase()));
+  const dl = (f) => `/api/repo/${encodeURIComponent(node.id)}/download?name=${encodeURIComponent(f.name)}`;
+
+  return html`<${React.Fragment}>
+    <div className="section-title">Repositório</div>
+    <div className="repo-explain"><${FolderArchive} size=${16} />
+      <div>Guarda os arquivos que o nó anterior gerou${sources.length ? html`<span> (<b>${sources.map((n) => nodeName(n)).join(', ')}</b>)</span>` : ''} e deixa a lista aqui para baixar.
+      No Python, informe o caminho em <code>output = {"arquivo": arquivo}</code> (ou <code>"arquivos": [...]</code>).</div></div>
+    <div className="repo-head">
+      <b>Arquivos</b>
+      ${list && html`<span className="muted">${list.total} · ${fmtSize(list.size || 0)}</span>`}
+      <span className="grow"></span>
+      ${!readOnly && html`<button type="button" className="icon-btn" title="Abrir a pasta no Explorer (no computador do servidor)" onClick=${openFolder}><${FolderOpen} size=${14} /></button>`}
+      <button type="button" className="icon-btn" title="Atualizar" onClick=${load}><${RefreshCw} size=${14} /></button>
+    </div>
+    ${list?.folder && html`<div className="repo-path" title=${list.folder}>${list.folder}</div>`}
+    ${err && html`<div className="hint error">${err}</div>`}
+    ${list && !list.exists && html`<div className="hint">A pasta ainda não existe — ela é criada na primeira execução.</div>`}
+    ${list?.total > 8 && html`<input className="repo-search" placeholder="Buscar arquivo" value=${q} onChange=${(e) => setQ(e.target.value)} />`}
+    ${list?.exists && html`<div className="repo-files">
+      ${files.length === 0 && html`<div className="hint">${q ? 'Nenhum arquivo com esse nome.' : 'Pasta vazia.'}</div>`}
+      ${files.slice(0, 100).map((f) => html`<div key=${f.name} className=${'repo-file' + ((result?.saved || []).includes(f.name.split('/').pop()) ? ' fresh' : '')}>
+        <a href=${dl(f)} download title=${`Baixar ${f.name}`}><${Download} size=${14} /><span className="repo-name">${f.name}</span></a>
+        <span className="repo-meta">${fmtSize(f.size)} · ${fmtDate(f.modified)}</span>
+        ${!readOnly && html`<button type="button" className="icon-btn" title="Apagar arquivo" onClick=${() => remove(f)}><${Trash2} size=${13} /></button>`}
+      </div>`)}
+      ${list.total > list.files.length && html`<div className="hint">Mostrando os ${list.files.length} mais recentes de ${list.total}.</div>`}
+    </div>`}
+    <div className="section-title">Configuração do repositório</div>
+    <label>Pasta do repositório
+      <input value=${d.folder || ''} onChange=${(e) => set('folder')(e.target.value)}
+        placeholder=${'vazio = repositorio\\' + ((d.label || 'repositorio').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w.-]+/g, '-').toLowerCase()) + ' (dentro da pasta do app)'} /></label>
+    <div className="hint">Caminho no computador onde o <code>python app.py</code> roda. Ex.: <code>${'C:\\Exportacoes\\Equipe'}</code> ou <code>${'\\\\servidor\\relatorios'}</code>.</div>
+    <div className="row">
+      <label>Ao executar<${Select} value=${d.mode || 'copy'} onChange=${set('mode')} options=${[
+        ['copy', 'Copiar o arquivo para a pasta'], ['move', 'Mover o arquivo para a pasta'], ['list', 'Só listar a pasta']]} /></label>
+      <label>Se já existir<${Select} value=${d.conflict || 'version'} onChange=${set('conflict')} options=${[
+        ['version', 'Manter os dois (adiciona data/hora)'], ['replace', 'Substituir']]} /></label>
+    </div>
+    <div className="row">
+      <label>Filtro<input value=${d.pattern || ''} onChange=${(e) => set('pattern')(e.target.value)} placeholder="*.txt; *.csv" /></label>
+      <label>Manter os últimos<input type="number" min="0" value=${d.keep ?? ''} onChange=${(e) => set('keep')(e.target.value)} placeholder="0 = todos" /></label>
+    </div>
+    <label className="switch"><input type="checkbox" checked=${!!d.byDate} onChange=${(e) => set('byDate')(e.target.checked)} />
+      <span>Organizar em subpastas por data (AAAA-MM-DD)</span></label>
+    ${Number(d.keep) > 0 && html`<div className="hint">Depois de cada execução apaga os mais antigos e mantém só ${d.keep} arquivo(s)${d.pattern ? ` com o filtro ${d.pattern}` : ''}.</div>`}
+
+  <//>`;
+}
+
 function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChange, onResizable, onDelete, onDuplicate, onClose }) {
+  const { readOnly } = useContext(StatusCtx);
   const def = KINDS[node.data.kind];
   const d = node.data;
   const set = (key) => (val) => onChange({ [key]: val });
@@ -1009,7 +1154,7 @@ function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChan
   const [liveVars, setLiveVars] = useState(null);
   const result = localResult && (!nodeResult || localResult.checked_at >= nodeResult.checked_at) ? localResult : nodeResult;
   const upstream = useMemo(() => upstreamNodes(node.id, nodes, edges), [node.id, nodes, edges]);
-  const js = isJavaScript(d), python = isPython(d) || js, postgres = isPostgres(d), http = HTTP_KINDS.includes(d.kind);
+  const js = isJavaScript(d), python = isPython(d) || js, postgres = isPostgres(d), http = HTTP_KINDS.includes(d.kind), repo = isRepository(d);
   const isHook = d.kind === 'webhook', isSched = d.kind === 'schedule';
   const runTrigger = async () => {
     setRunning(true);
@@ -1057,7 +1202,7 @@ function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChan
         <div><div className="panel-kind">${def.name}</div><div className="panel-title">${d.label || def.name}</div></div>
         <button className="icon-btn" onClick=${onClose} title="Fechar"><${X} size=${16} /></button>
       </header>
-      <div className="panel-body">
+      <div className="panel-body"><fieldset className="ro-fieldset" disabled=${readOnly}>
         <label className="switch" title="Mostra alças nas bordas do quadrado para aumentar/diminuir">
           <input type="checkbox" checked=${!!d.resizable} onChange=${(e) => onResizable(e.target.checked)} />
           <span>Editar tamanho do quadrado</span>
@@ -1070,13 +1215,15 @@ function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChan
         ${isSched && html`<${ScheduleSection} node=${node} set=${set} trigger=${trigger} onRunNow=${runTrigger} running=${running || trigger?.running} />`}
         ${isHook && html`<${WebhookSection} node=${node} set=${set} result=${nodeResult} onTest=${testHook} testing=${running} />`}
 
-        ${(http || python || postgres) && html`<div className="flow-toggle">
+        ${repo && html`<${RepositorySection} node=${node} set=${set} result=${result} upstream=${upstream} readOnly=${readOnly} />`}
+
+        ${(http || python || postgres || repo) && html`<div className="flow-toggle">
           <label>No "Executar fluxo"
             <${Select} value=${d.runInFlow === true ? 'yes' : d.runInFlow === false ? 'no' : 'auto'}
               onChange=${(v) => set('runInFlow')(v === 'yes' ? true : v === 'no' ? false : undefined)}
               options=${[['auto', 'Automático'], ['yes', 'Sempre executar'], ['no', 'Não executar']]} /></label>
           <div className="hint">${nodeAction(node)
-            ? html`<b>Executa</b> ${python ? 'o código' : postgres ? 'a query' : 'a requisição configurada abaixo'} quando você clicar em ▶ Executar fluxo.`
+            ? html`<b>Executa</b> ${python ? 'o código' : postgres ? 'a query' : repo ? 'o repositório (guarda os arquivos do nó anterior)' : 'a requisição configurada abaixo'} quando você clicar em ▶ Executar fluxo.`
             : html`<b>Não executa</b> no fluxo${http ? ' (configure método/body/token e a URL abaixo, ou escolha "Sempre executar")' : python ? ' (escreva o código)' : postgres ? ' (escreva a query)' : ''}.`}</div>
         </div>`}
 
@@ -1139,9 +1286,9 @@ function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChan
           <label>Tempo máximo (s)<${Field} field=${{ type: 'number', placeholder: '30' }} value=${d.queryTimeout} onChange=${set('queryTimeout')} /></label>
         <//>`}
 
-        ${(python || postgres) && html`<${React.Fragment}>
-          <button className="btn primary" onClick=${runNode} disabled=${running} title="Ctrl+Enter no editor também executa">
-            ${running ? html`<span className="spinner"></span> Executando…` : html`<${Play} size=${14} /> ${python ? 'Executar código' : 'Executar query'}`}</button>
+        ${(python || postgres || repo) && html`<${React.Fragment}>
+          <button className="btn primary" onClick=${runNode} disabled=${running} title=${repo ? 'Pega o arquivo informado pelo nó anterior e guarda na pasta' : 'Ctrl+Enter no editor também executa'}>
+            ${running ? html`<span className="spinner"></span> Executando…` : html`<${Play} size=${14} /> ${python ? 'Executar código' : repo ? 'Executar agora (guardar arquivo)' : 'Executar query'}`}</button>
           ${result && html`<div className="result" style=${{ borderColor: STATUS_COLORS[result.status] }}>
             <div className="result-head" style=${{ color: STATUS_COLORS[result.status] }}>
               <span className="dot" style=${{ background: STATUS_COLORS[result.status] }}></span>
@@ -1152,11 +1299,11 @@ function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChan
             ${result.checked_at && html`<div className="result-time">Executado: ${new Date(result.checked_at * 1000).toLocaleTimeString('pt-BR')}</div>`}
           </div>`}
         <//>`}
-      </div>
-      <footer>
+      </fieldset></div>
+      ${!readOnly && html`<footer>
         <button className="btn" onClick=${onDuplicate}><${Copy} size=${14} /> Duplicar</button>
         <button className="btn danger" onClick=${onDelete}><${Trash2} size=${14} /> Excluir</button>
-      </footer>
+      </footer>`}
     </div>`;
 }
 
@@ -1195,6 +1342,7 @@ function SizeControl({ node, onSize, keepRatio, src }) {
 }
 
 function ConditionPanel({ node, nodes, getLastResult, onChange, onSize, onDelete, onDuplicate, onClose }) {
+  const { readOnly } = useContext(StatusCtx);
   const d = node.data;
   const set = (k) => (v) => onChange({ [k]: v });
   const rules = d.rules || [];
@@ -1221,7 +1369,7 @@ function ConditionPanel({ node, nodes, getLastResult, onChange, onSize, onDelete
         <div><div className="panel-kind">Condição (SE)</div><div className="panel-title">${d.label || 'Condição'}</div></div>
         <button className="icon-btn" onClick=${onClose} title="Fechar"><${X} size=${16} /></button>
       </header>
-      <div className="panel-body">
+      <div className="panel-body"><fieldset className="ro-fieldset" disabled=${readOnly}>
         <div className="cond-explain"><${Zap} size=${15} />
           <div>Este elemento fica <b>oculto</b>. Ele só aparece ao clicar em <b>▶ Executar fluxo</b>, e somente se a regra abaixo for verdadeira.
           Fora da execução ele aparece tracejado, só para você posicionar e editar.</div></div>
@@ -1287,11 +1435,11 @@ function ConditionPanel({ node, nodes, getLastResult, onChange, onSize, onDelete
             <label>Fundo<input type="color" value=${d.bg || '#ffffff'} onInput=${(e) => set('bg')(e.target.value)} /></label>
           </div>
         <//>`}
-      </div>
-      <footer>
+      </fieldset></div>
+      ${!readOnly && html`<footer>
         <button className="btn" onClick=${onDuplicate}><${Copy} size=${14} /> Duplicar</button>
         <button className="btn danger" onClick=${onDelete}><${Trash2} size=${14} /> Excluir</button>
-      </footer>
+      </footer>`}
     </div>`;
 }
 
@@ -1331,6 +1479,7 @@ function CurlBox({ edge, nodes, edges }) {
 }
 
 function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onClose }) {
+  const { readOnly } = useContext(StatusCtx);
   const source = nodes.find((n) => n.id === edge.source);
   const target = nodes.find((n) => n.id === edge.target);
   const testSource = edge.data?.check?.testNode === 'source';
@@ -1364,7 +1513,7 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
           <div className="panel-title">${nodeName(source)} → ${nodeName(target)}</div></div>
         <button className="icon-btn" onClick=${onClose}><${X} size=${16} /></button>
       </header>
-      <div className="panel-body">
+      <div className="panel-body"><fieldset className="ro-fieldset" disabled=${readOnly}>
         <label>Rótulo da conexão
           <${Field} field=${{ placeholder: 'ex.: JDBC, REST, VPN…' }} value=${edge.data?.label} onChange=${(v) => onChange({ label: v })} /></label>
 
@@ -1428,8 +1577,8 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
             <${CurlBox} edge=${edge} nodes=${nodes} edges=${edges} />
           <//>`}
         ${type === 'run' && html`<div className="hint">
-          ${runnable ? html`Executa o ${isPython(td) ? 'código Python' : isJavaScript(td) ? 'código JavaScript' : 'query'} de <b>${nodeName(target)}</b>. Configure no próprio nó (clique nele).`
-            : html`O destino não é um nó Python ou PostgreSQL.`}
+          ${runnable ? html`Executa ${isPython(td) ? 'o código Python' : isJavaScript(td) ? 'o código JavaScript' : isRepository(td) ? 'o repositório (guarda os arquivos do nó anterior)' : 'a query'} de <b>${nodeName(target)}</b>. Configure no próprio nó (clique nele).`
+            : html`O destino não é um nó Python, PostgreSQL ou Repositório.`}
           ${check.enabled ? html` <b>Atenção:</b> com teste contínuo ele roda a cada ${check.interval || 60}s.` : ''}</div>`}
         ${type !== 'none' && html`<${React.Fragment}>
           <div className="row">
@@ -1451,8 +1600,8 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
             ${result.response && html`<details className="result-response" open><summary>Resposta do servidor</summary><pre>${result.response}</pre></details>`}
             <div className="result-time">Último teste: ${new Date(result.checked_at * 1000).toLocaleTimeString('pt-BR')}</div>
           </div>`}
-      </div>
-      <footer><button className="btn danger" onClick=${onDelete}><${Trash2} size=${14} /> Excluir conexão</button></footer>
+      </fieldset></div>
+      ${!readOnly && html`<footer><button className="btn danger" onClick=${onDelete}><${Trash2} size=${14} /> Excluir conexão</button></footer>`}
     </div>`;
 }
 
@@ -1469,6 +1618,7 @@ function nodeAction(n) {
   if (d.runInFlow === false) return null;
   if (isCode(d)) return (d.code || '').trim() ? 'run' : null;
   if (isPostgres(d)) return (d.query || '').trim() ? 'run' : null;
+  if (isRepository(d)) return 'run';
   if (!HTTP_KINDS.includes(d.kind)) return null;
   const r = d.request || {};
   const hasUrl = !!(nodeUrlHint(d) || (r.url || '').includes('://'));
@@ -1512,7 +1662,9 @@ function executionPlan(nodes, edges) {
   return plan.map((st, i) => ({ ...st, key: `${st.kind}:${st.id}`, index: i, state: 'queued' }));
 }
 
+const RUN_SOURCE = { schedule: 'Disparado pelo agendador', webhook: 'Disparado pelo webhook' };
 function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
+  const remote = run.source && run.source !== 'manual';
   const label = (id) => nodeName(nodes.find((n) => n.id === id));
   const done = run.steps.filter((s) => s.state === 'done');
   const ok = done.filter((s) => s.result.status === 'online').length;
@@ -1529,6 +1681,8 @@ function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
         <strong>${running ? 'Executando fluxo…' : (run.cancelled ? 'Execução interrompida' : 'Execução concluída')}</strong>
         <span className="run-time">${secs}s</span>
       </div>
+      ${remote && html`<div className="run-source"><${CalendarClock} size=${13} /> ${RUN_SOURCE[run.source] || 'Disparado no servidor'}${run.sourceLabel ? html`<span> · <b>${run.sourceLabel}</b></span>` : ''}
+        ${run.phase === 'done' && !run.pinned && html`<span className="muted"> · fecha sozinho</span>`}</div>`}
       ${run.paused > 0 && html`<div className="run-note">⏸ ${run.paused} monitoramento(s) contínuo(s) pausado(s) — voltam ao clicar em OK.</div>`}
       <ol className="run-steps">
         ${run.steps.map((s) => {
@@ -1559,9 +1713,9 @@ function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
         ${run.conditions?.total > 0 && html`<span className="pill violet" title="Elementos de Condição (SE) exibidos">SE: ${shown}/${run.conditions.total} exibido(s)</span>`}
       </div>`}
       <div className="run-actions">
-        ${running
+        ${running && !remote
           ? html`<button className="btn danger" onClick=${onStop}><${Square} size=${13} /> Parar</button>`
-          : html`<button className="btn primary" onClick=${onOk}>OK</button>`}
+          : html`<button className="btn primary" onClick=${onOk}>${running ? 'Ocultar' : 'OK'}</button>`}
       </div>
     </div>`;
 }
@@ -1577,6 +1731,10 @@ function Flow() {
   const [snapGuides, setSnapGuides] = useState(() => { try { return localStorage.getItem('ld-guides') !== '0'; } catch { return true; } });
   useEffect(() => { try { localStorage.setItem('ld-guides', snapGuides ? '1' : '0'); } catch { /* sem storage */ } }, [snapGuides]);
   const onNodesChange = useCallback((changes) => {
+    if (!canEditRef.current) {                       // só visualização: pode selecionar, não mexer
+      changes = changes.filter((c) => c.type === 'select' || c.type === 'dimensions');
+      if (!changes.length) return;
+    }
     // arrastando UM elemento → guias de alinhamento + encaixe (Alt desliga temporariamente)
     const drag = changes.length === 1 && changes[0].type === 'position' && changes[0].dragging && changes[0].position;
     if (drag && snapGuides && !window.__altDown) {
@@ -1596,7 +1754,11 @@ function Flow() {
     }
     onNodesChangeBase(changes);
   }, [onNodesChangeBase, snapGuides]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+  const [edges, setEdges, onEdgesChangeBase] = useEdgesState([]);
+  const onEdgesChange = useCallback((changes) => {
+    if (!canEditRef.current) changes = changes.filter((c) => c.type === 'select');
+    if (changes.length) onEdgesChangeBase(changes);
+  }, [onEdgesChangeBase]);
   const [results, setResults] = useState({});
   const [nodeResults, setNodeResults] = useState({});
   const [me, setMe] = useState(null);
@@ -1613,8 +1775,24 @@ function Flow() {
   const [selected, setSelected] = useState(null); // {type:'node'|'edge', id}
   const [loaded, setLoaded] = useState(false);
   const [wsOnline, setWsOnline] = useState(false);
-  const [run, setRun] = useState(null); // execução manual: { phase, steps, paused, startedAt, finishedAt }
+  const [run, setRun] = useState(null); // execução: { phase, steps, paused, startedAt, finishedAt, source: 'manual' | 'schedule' | 'webhook' }
   const cancelRun = useRef(false);
+  const runRef = useRef(null);
+  runRef.current = run;
+  const autoClose = useRef(null);
+  // colaboração
+  const [shareOpen, setShareOpen] = useState(false);
+  const [presence, setPresence] = useState([]);
+  const [cursors, setCursors] = useState({});        // cid → { name, x, y, sel }
+  const canEdit = !board || ['owner', 'edit', 'admin'].includes(board.access);
+  const canEditRef = useRef(true);
+  canEditRef.current = canEdit;
+  const meRef = useRef(null);
+  meRef.current = me;
+  const wsRef = useRef(null);
+  const joined = useRef(false);
+  const synced = useRef(null);                       // o que o servidor já tem (para enviar só o que mudou)
+  const syncTimer = useRef(null);
   const { screenToFlowPosition, setViewport, getViewport } = useReactFlow();
   useEffect(() => {
     const down = (e) => { if (e.key === 'Alt') window.__altDown = true; };
@@ -1635,6 +1813,7 @@ function Flow() {
       setBoard(d.board || null);
       setNodes(d.nodes || []);
       setEdges(d.edges || []);
+      synced.current = mapOf(d.nodes || [], d.edges || []);
       setResults(d.results || {});
       setNodeResults(d.nodeResults || {});
       if (d.viewport) setViewport(d.viewport);
@@ -1642,35 +1821,160 @@ function Flow() {
     }).catch(() => setLoaded(true));
   }, []);
 
-  // ---------- salvar automaticamente ----------
-  const save = useCallback(() => {
-    const clean = (arr) => arr.map(({ selected, dragging, ...rest }) => rest);
-    fetch(`/api/boards/${encodeURIComponent(BOARD_ID)}/diagram`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nodes: clean(nodes), edges: clean(edges), viewport: getViewport() }),
+  // ---------- salvar / sincronizar (tempo real) ----------
+  // A cada ~0,1 s envia só os nós/conexões que mudaram. Pelo WebSocket quando conectado
+  // (os outros recebem na hora); senão por HTTP. O servidor grava o arquivo do quadro.
+  const sendPatch = (patch, onFail) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === 1 && joined.current) { ws.send(JSON.stringify({ type: 'patch', bid: BOARD_ID, ...patch })); return; }
+    fetch(`/api/boards/${encodeURIComponent(BOARD_ID)}/patch`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Client-Id': CLIENT_ID }, body: JSON.stringify(patch),
+    }).then((r) => { if (!r.ok && r.status !== 403) throw new Error(r.status); }).catch(() => onFail?.());
+  };
+  const flushSync = () => {
+    clearTimeout(syncTimer.current);
+    syncTimer.current = null;
+    if (!synced.current || !canEditRef.current) return;
+    const { nodes: nds, edges: eds } = latest.current;
+    const cur = mapOf(nds, eds);
+    const prev = synced.current;
+    const patch = {};
+    for (const [k, key] of [['n', 'nodes'], ['e', 'edges']]) {
+      const put = [], del = [];
+      for (const [id, str] of cur[k]) if (prev[k].get(id) !== str) put.push(JSON.parse(str));
+      for (const id of prev[k].keys()) if (!cur[k].has(id)) del.push(id);
+      if (put.length || del.length) patch[key] = { put, del };
+    }
+    if (!patch.nodes && !patch.edges) return;
+    synced.current = cur;
+    sendPatch(patch, () => {
+      // servidor fora do ar: devolve esses itens para "pendente" e tenta de novo
+      for (const [k, key] of [['n', 'nodes'], ['e', 'edges']]) {
+        for (const it of patch[key]?.put || []) { if (prev[k].has(it.id)) synced.current[k].set(it.id, prev[k].get(it.id)); else synced.current[k].delete(it.id); }
+        for (const id of patch[key]?.del || []) synced.current[k].set(id, prev[k].get(id));
+      }
+      if (!syncTimer.current) syncTimer.current = setTimeout(flushSync, 2000);
     });
-  }, [nodes, edges, getViewport]);
-
+  };
   useEffect(() => {
-    if (!loaded) return;
-    const t = setTimeout(save, 600);
-    return () => clearTimeout(t);
+    if (!loaded || !canEdit) return;
+    if (!syncTimer.current) syncTimer.current = setTimeout(flushSync, 100);
   }, [nodes, edges, loaded]);
+  useEffect(() => {
+    const bye = () => flushSync();
+    window.addEventListener('beforeunload', bye);
+    return () => window.removeEventListener('beforeunload', bye);
+  }, []);
+  const viewTimer = useRef(null);
+  const saveViewport = () => {
+    if (!canEditRef.current) return;
+    clearTimeout(viewTimer.current);
+    viewTimer.current = setTimeout(() => sendPatch({ viewport: getViewport() }), 800);
+  };
+
+  // alteração feita por outra pessoa
+  const applyRemote = (msg) => {
+    for (const [k, key] of [['n', 'nodes'], ['e', 'edges']]) {
+      const part = msg[key];
+      if (!part) continue;
+      for (const base of [synced.current, history.current.last]) {     // não reenviar nem entrar no desfazer
+        if (!base) continue;
+        (part.del || []).forEach((id) => base[k].delete(id));
+        (part.put || []).forEach((it) => base[k].set(it.id, elStr(it)));
+      }
+    }
+    if (msg.nodes) { latest.current = { ...latest.current, nodes: mergeRemote(latest.current.nodes, msg.nodes) }; setNodes((nds) => mergeRemote(nds, msg.nodes)); }
+    if (msg.edges) { latest.current = { ...latest.current, edges: mergeRemote(latest.current.edges, msg.edges) }; setEdges((eds) => mergeRemote(eds, msg.edges)); }
+  };
+  const replaceAll = (nds, eds) => {
+    synced.current = mapOf(nds, eds);
+    history.current = { past: [], future: [], last: mapOf(nds, eds), skip: false };
+    latest.current = { nodes: nds, edges: eds };
+    setNodes(nds); setEdges(eds);
+    setHistVer((v) => v + 1);
+  };
+  const resync = () => {
+    flushSync();                                       // primeiro envia o que ficou pendente
+    setTimeout(() => fetch(`/api/boards/${encodeURIComponent(BOARD_ID)}/diagram`).then((r) => r.json())
+      .then((d) => { if (d.nodes) replaceAll(d.nodes, d.edges || []); }).catch(() => {}), 300);
+  };
+
+  // ---------- execução disparada no servidor (agendador / webhook): mesma animação do ▶ ----------
+  const finishRunState = (r, cancelled) => {
+    const { nodes: nds, edges: eds } = latest.current;
+    const byKey = Object.fromEntries(r.steps.map((s) => [s.key, s]));
+    const get = (id) => {
+      const own = byKey[`node:${id}`]?.result;
+      if (own) return own;
+      const ins = eds.filter((e) => testedNodeId(e) === id).map((e) => byKey[`edge:${e.id}`]?.result).filter(Boolean);
+      return ins.find((x) => x.code != null) || ins[ins.length - 1] || null;
+    };
+    const conds = nds.filter((n) => n.type === 'condition');
+    const shown = conds.filter((n) => condVisible(n.data, get) === true).length;
+    return { ...r, phase: 'done', finishedAt: Date.now(), cancelled, conditions: { total: conds.length, shown } };
+  };
+  const onFlowMessage = (msg) => {
+    if (msg.phase === 'start') {
+      const cur = runRef.current;
+      if (cur && (cur.source === 'manual' || cur.phase === 'running')) return;   // não atrapalha outra execução na tela
+      clearTimeout(autoClose.current);
+      setSelected(null);
+      setRun({ phase: 'running', source: msg.source?.kind || 'schedule', sourceLabel: msg.source?.label, runId: msg.runId,
+        paused: 0, startedAt: Date.now(), steps: (msg.steps || []).map((st, i) => ({ ...st, key: `${st.kind}:${st.id}`, index: i, state: 'queued' })) });
+      return;
+    }
+    if (msg.phase === 'step') {
+      setRun((r) => (r && r.runId === msg.runId
+        ? { ...r, steps: r.steps.map((st) => (st.index === msg.index ? { ...st, state: msg.state, result: msg.result } : st)) } : r));
+    }
+    if (msg.phase === 'end') {
+      setRun((r) => (r && r.runId === msg.runId ? finishRunState(r, false) : r));
+      clearTimeout(autoClose.current);
+      autoClose.current = setTimeout(() => setRun((r) => (r && r.runId === msg.runId && r.phase === 'done' && !r.pinned ? null : r)), 8000);
+    }
+  };
 
   // ---------- WebSocket: status ao vivo ----------
   useEffect(() => {
     let ws, retry, keepAlive, closed = false;
     const connect = () => {
       ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-      ws.onopen = () => { setWsOnline(true); keepAlive = setInterval(() => ws.readyState === 1 && ws.send('ping'), 20000); };
+      wsRef.current = ws;
+      ws.onopen = () => {
+        setWsOnline(true);
+        ws.send(JSON.stringify({ type: 'join', bid: BOARD_ID, cid: CLIENT_ID }));
+        keepAlive = setInterval(() => ws.readyState === 1 && ws.send('ping'), 20000);
+      };
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
-        if (msg.type === 'snapshot') { setResults(msg.results || {}); setNodeResults(msg.nodeResults || {}); }
+        if (msg.bid && msg.bid !== BOARD_ID) return;
+        if (msg.type === 'snapshot') {
+          setResults(msg.results || {}); setNodeResults(msg.nodeResults || {});
+          const again = joined.current === null;            // reconectou: pega o que os outros mudaram nesse meio tempo
+          joined.current = true;
+          if (again) resync(); else flushSync();
+        }
         if (msg.type === 'node') setNodeResults((r) => ({ ...r, [msg.nodeId]: msg.result }));
         if (msg.type === 'schedules') setTrigTick((t) => t + 1);
         if (msg.type === 'status') setResults((r) => ({ ...r, [msg.edgeId]: msg.result }));
+        if (msg.type === 'patch') applyRemote(msg);
+        if (msg.type === 'diagram') replaceAll(msg.nodes || [], msg.edges || []);
+        if (msg.type === 'flow') onFlowMessage(msg);
+        if (msg.type === 'board' && msg.name) setBoard((b) => (b ? { ...b, name: msg.name } : b));
+        if (msg.type === 'presence') {
+          setPresence(msg.users || []);
+          const alive = new Set((msg.users || []).map((u) => u.cid));
+          setCursors((c) => Object.fromEntries(Object.entries(c).filter(([cid]) => alive.has(cid))));
+        }
+        if (msg.type === 'cursor') setCursors((c) => ({ ...c, [msg.cid]: { name: msg.name, x: msg.x, y: msg.y, sel: msg.sel || [] } }));
+        if (msg.type === 'error' && msg.error) console.warn(msg.error);
+        if (msg.type === 'access' && (msg.email === '*' || msg.email === meRef.current?.email)) {
+          if (!msg.access) { alert(msg.email === '*' ? 'Este quadro foi excluído.' : 'Seu acesso a este quadro foi removido.'); location.href = '/'; return; }
+          setBoard((b) => (b ? { ...b, access: msg.access } : b));
+        }
       };
       ws.onclose = (ev) => {
+        if (joined.current) joined.current = null;          // null = já esteve conectado (reconexão)
         setWsOnline(false); clearInterval(keepAlive);
         if (ev.code === 4401) { location.href = '/login'; return; }
         if (!closed) retry = setTimeout(connect, 2000);
@@ -1718,7 +2022,9 @@ function Flow() {
   }).catch(() => {});
 
   const runFlow = async () => {
-    if (run) return;
+    if (!canEdit || (run && (run.source === 'manual' || run.phase === 'running'))) return;
+    clearTimeout(autoClose.current);
+    flushSync();
     const order = executionPlan(nodes, edges);
     if (!order.length) { alert('Nada para executar: configure um teste nas conexões ou uma requisição / código / query nos nós.'); return; }
 
@@ -1730,7 +2036,7 @@ function Flow() {
     // 2) executa cada conexão na ordem do fluxo
     cancelRun.current = false;
     setSelected(null);
-    setRun({ phase: 'running', steps: order, paused, startedAt: Date.now() });
+    setRun({ phase: 'running', source: 'manual', steps: order, paused, startedAt: Date.now() });
     const update = (fn) => setRun((r) => r && { ...r, steps: r.steps.map(fn) });
 
     for (let i = 0; i < order.length; i++) {
@@ -1755,23 +2061,12 @@ function Flow() {
     }
 
     // 3) fica na tela com o resultado até o usuário clicar em OK
-    setRun((r) => {
-      if (!r) return r;
-      const byKey = Object.fromEntries(r.steps.map((s) => [s.key, s]));
-      const get = (id) => {
-        const own = byKey[`node:${id}`]?.result;
-        if (own) return own;
-        const ins = edges.filter((e) => testedNodeId(e) === id).map((e) => byKey[`edge:${e.id}`]?.result).filter(Boolean);
-        return ins.find((x) => x.code != null) || ins[ins.length - 1] || null;
-      };
-      const conds = nodes.filter((n) => n.type === 'condition');
-      const shown = conds.filter((n) => condVisible(n.data, get) === true).length;
-      return { ...r, phase: 'done', finishedAt: Date.now(), cancelled: cancelRun.current, conditions: { total: conds.length, shown } };
-    });
+    setRun((r) => (r ? finishRunState(r, cancelRun.current) : r));
   };
 
   // 4) OK: fecha a execução e retoma os monitoramentos que estavam ativos
   const finishRun = () => {
+    clearTimeout(autoClose.current);
     if (run?.paused) setMonitorPaused(false);
     setRun(null);
   };
@@ -1807,7 +2102,8 @@ function Flow() {
     }
     const def = KINDS[item.kind];
     const extra = item.kind === 'webhook' ? { hookToken: newToken(), onReceive: 'downstream', enabled: true }
-      : item.kind === 'schedule' ? { enabled: false, mode: 'weekly', time: '08:00', days: [0, 1, 2, 3, 4], every: 15, unit: 'min', target: 'downstream' } : {};
+      : item.kind === 'schedule' ? { enabled: false, mode: 'weekly', time: '08:00', days: [0, 1, 2, 3, 4], every: 15, unit: 'min', target: 'downstream' }
+      : item.kind === 'repository' ? { mode: 'copy', conflict: 'version' } : {};
     const node = {
       id: uid('n'), type: 'device', position,
       data: { kind: item.kind, label: item.label || def.name, ...extra, ...(item.defaults || {}) },
@@ -1817,21 +2113,20 @@ function Flow() {
   }, []);
 
   // ---------- desfazer / refazer (Ctrl+Z / Ctrl+Y), igual ao Miro ----------
+  // Cada passo guarda só os elementos que VOCÊ alterou ([id, antes, depois]). Assim o Ctrl+Z
+  // desfaz a sua alteração sem desfazer o que outra pessoa fez no mesmo quadro.
   const history = useRef({ past: [], future: [], last: null, skip: false });
   const [, setHistVer] = useState(0);
   const latest = useRef({ nodes, edges });
   latest.current = { nodes, edges };
-  const snapshot = (nds, eds) => JSON.stringify({
-    n: nds.filter((x) => !(x.type === 'comment' && !(x.data.messages || []).length))      // comentário ainda vazio não conta
-      .map(({ selected: _s, dragging: _d, measured: _m, resizing: _r, ...rest }) => rest),
-    e: eds.map(({ selected: _s, ...rest }) => rest),
-  });
+  const curMap = useMemo(() => (loaded ? mapOf(nodes, edges) : null), [nodes, edges, loaded]);
   const commitHistory = () => {
     const h = history.current;
-    const cur = snapshot(latest.current.nodes, latest.current.edges);
+    const cur = mapOf(latest.current.nodes, latest.current.edges);
     if (h.last === null) { h.last = cur; return false; }
-    if (cur === h.last) return false;
-    h.past.push(h.last);
+    const ch = changesBetween(h.last, cur);
+    if (!ch) return false;
+    h.past.push(ch);
     if (h.past.length > 100) h.past.shift();
     h.future = [];
     h.last = cur;
@@ -1841,33 +2136,36 @@ function Flow() {
   useEffect(() => {
     if (!loaded) return;
     const h = history.current;
-    if (h.skip) { h.skip = false; h.last = snapshot(nodes, edges); return; }
+    if (h.skip) { h.skip = false; h.last = curMap; return; }
     if (nodes.some((n) => n.dragging || n.resizing)) return;     // grava só quando soltar
     const t = setTimeout(commitHistory, 300);
     return () => clearTimeout(t);
   }, [nodes, edges, loaded]);
-  const restore = (str) => {
-    const { n, e } = JSON.parse(str);
+  const restoreChange = (ch, idx) => {
     history.current.skip = true;
-    setNodes(n); setEdges(e);
+    setNodes((nds) => applyEls(nds, ch.n, idx));
+    setEdges((eds) => applyEls(eds, ch.e, idx));
     setSelected(null);
     setHistVer((v) => v + 1);
   };
   const undo = () => {
+    if (!canEditRef.current) return;
     const h = history.current;
     commitHistory();                         // guarda a última alteração ainda pendente
-    if (!h.past.length) return;
-    h.future.push(h.last);
-    h.last = h.past.pop();
-    restore(h.last);
+    const ch = h.past.pop();
+    if (!ch) return;
+    h.future.push(ch);
+    restoreChange(ch, 1);
   };
   const redo = () => {
+    if (!canEditRef.current) return;
     const h = history.current;
-    if (!h.future.length) return;
-    h.past.push(h.last);
-    h.last = h.future.pop();
-    restore(h.last);
+    const ch = h.future.pop();
+    if (!ch) return;
+    h.past.push(ch);
+    restoreChange(ch, 2);
   };
+  const pendingUndo = !!(curMap && history.current.last && changesBetween(history.current.last, curMap));
   useEffect(() => {
     const onKey = (e) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
@@ -1924,7 +2222,7 @@ function Flow() {
 
   const onPaneClick = (e) => {
     setSelected(null);
-    if (tool === 'select' || tool === 'pen') return;
+    if (tool === 'select' || tool === 'pen' || !canEdit) return;
     const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
     if (tool === 'image') { pickImage(pos); setTool('select'); return; }
     if (tool === 'comment') {
@@ -1941,7 +2239,7 @@ function Flow() {
   // colar imagem (Ctrl+V)
   useEffect(() => {
     const onPaste = (e) => {
-      if (e.target.closest?.('input, textarea, [contenteditable]')) return;
+      if (!canEditRef.current || e.target.closest?.('input, textarea, [contenteditable]')) return;
       const file = [...(e.clipboardData?.files || [])].find((f) => f.type.startsWith('image/'));
       if (file) { e.preventDefault(); insertImage(file); }
     };
@@ -1953,7 +2251,7 @@ function Flow() {
   useEffect(() => {
     const keys = { v: 'select', f: 'frame', n: 'sticky', t: 'text', s: 'shape:rect', p: 'pen', c: 'comment' };
     const onKey = (e) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+      if (!canEditRef.current || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('input, textarea, select, [contenteditable]')) return;
       const k = e.key.toLowerCase();
       if (e.key === 'Escape') setTool('select');
       else if (k === 'i') pickImage();
@@ -1990,6 +2288,7 @@ function Flow() {
   const onDragOver = useCallback((e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }, []);
   const onDrop = useCallback((e) => {
     e.preventDefault();
+    if (!canEditRef.current) return;
     const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
     const file = [...(e.dataTransfer.files || [])].find((f) => f.type.startsWith('image/'));
     if (file) { insertImage(file, pos); return; }
@@ -2006,7 +2305,7 @@ function Flow() {
 
   // ---------- conectar ----------
   const onConnect = useCallback((params) => {
-    if (params.source === params.target) return;
+    if (params.source === params.target || !canEditRef.current) return;
     const target = nodes.find((n) => n.id === params.target);
     const source = nodes.find((n) => n.id === params.source);
     const edge = {
@@ -2019,7 +2318,7 @@ function Flow() {
   }, [nodes]);
 
   // ---------- edição ----------
-  const updateNode = (id, patch) => setNodes((nds) => nds.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n)));
+  const updateNode = (id, patch) => canEditRef.current && setNodes((nds) => nds.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n)));
   // Liga/desliga o redimensionamento; ao desligar remove o tamanho salvo (volta ao padrão)
   const setNodeResizable = (id, on) => setNodes((nds) => nds.map((n) => {
     if (n.id !== id) return n;
@@ -2037,7 +2336,7 @@ function Flow() {
     setEdges((eds) => reconnectEdge(oldEdge, conn, eds, { shouldReplaceId: false }));
     setSelected({ type: 'edge', id: oldEdge.id });
   }, []);
-  const updateEdge = (id, patch) => setEdges((eds) => eds.map((e) => (e.id === id ? { ...e, data: { ...e.data, ...patch } } : e)));
+  const updateEdge = (id, patch) => canEditRef.current && setEdges((eds) => eds.map((e) => (e.id === id ? { ...e, data: { ...e.data, ...patch } } : e)));
   const deleteNode = (id) => {
     setNodes((nds) => nds.filter((n) => n.id !== id));
     setEdges((eds) => eds.filter((e) => e.source !== id && e.target !== id));
@@ -2089,6 +2388,7 @@ function Flow() {
   const boardAction = async (id) => {
     if (id === 'rename') { const n = prompt('Nome do quadro:', board?.name || ''); if (n?.trim()) renameBoard(n.trim()); }
     if (id === 'duplicate') { const b = await apiSend('POST', `/api/boards/${encodeURIComponent(BOARD_ID)}/duplicate`).catch((e) => alert(e.message)); if (b?.id) location.href = `/board/${b.id}`; }
+    if (id === 'share') setShareOpen(true);
     if (id === 'export') exportJson();
     if (id === 'import') fileInput.current.click();
     if (id === 'clear') clearAll();
@@ -2103,18 +2403,43 @@ function Flow() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  // ---------- presença: cursores e seleção das outras pessoas ----------
+  const remoteSel = useMemo(() => {
+    const out = {};
+    for (const c of Object.values(cursors)) for (const id of c.sel || []) (out[id] ||= []).push({ name: (c.name || '').split(' ')[0], color: avatarColor(c.name) });
+    return out;
+  }, [cursors]);
+  const selIds = nodes.filter((n) => n.selected).map((n) => n.id);
+  const selKey = selIds.join(',');
+  const lastCursor = useRef({ t: 0, x: null, y: null });
+  const sendCursor = (x, y) => {
+    lastCursor.current = { ...lastCursor.current, x, y };
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== 1 || !joined.current || presence.length < 2) return;
+    ws.send(JSON.stringify({ type: 'cursor', x, y, sel: selIds }));
+  };
+  useEffect(() => { sendCursor(lastCursor.current.x, lastCursor.current.y); }, [selKey, presence.length]);
+  const onCanvasPointerMove = (e) => {
+    const now = Date.now();
+    if (now - lastCursor.current.t < 40 || presence.length < 2) return;
+    lastCursor.current.t = now;
+    const p = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+    sendCursor(Math.round(p.x), Math.round(p.y));
+  };
+
   const selectEdge = useCallback((id) => setSelected({ type: 'edge', id }), []);
   const selNode = selected?.type === 'node' ? nodes.find((n) => n.id === selected.id) : null;
   const selEdge = selected?.type === 'edge' ? edges.find((e) => e.id === selected.id) : null;
 
   return html`
-    <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes, me, triggers }}>
-      <div className="layout">
-        <main className=${'canvas tool-' + tool.split(':')[0] + (showComments ? '' : ' hide-comments')} ref=${wrapper}>
-          <${BoardTools} tool=${tool} setTool=${(t) => { setTool(t); }} pen=${pen} setPen=${setPen} onImage=${() => pickImage()}
+    <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes, me, triggers, remoteSel, readOnly: !canEdit }}>
+      <div className=${'layout' + (canEdit ? '' : ' readonly')}>
+        <main className=${'canvas tool-' + tool.split(':')[0] + (showComments ? '' : ' hide-comments')} ref=${wrapper}
+              onPointerMove=${onCanvasPointerMove} onPointerLeave=${() => presence.length > 1 && sendCursor(null, null)}>
+          ${canEdit && html`<${BoardTools} tool=${tool} setTool=${(t) => { setTool(t); }} pen=${pen} setPen=${setPen} onImage=${() => pickImage()}
             toolsOpen=${toolsOpen} onTools=${() => setToolsOpen(!toolsOpen)}
-            onUndo=${undo} onRedo=${redo} canUndo=${history.current.past.length > 0 || (loaded && history.current.last !== null && snapshot(nodes, edges) !== history.current.last)} canRedo=${history.current.future.length > 0} />
-          ${toolsOpen && html`<${ToolsFlyout} onAdd=${addAtCenter} onClose=${() => setToolsOpen(false)} />`}
+            onUndo=${undo} onRedo=${redo} canUndo=${history.current.past.length > 0 || pendingUndo} canRedo=${history.current.future.length > 0} />`}
+          ${canEdit && toolsOpen && html`<${ToolsFlyout} onAdd=${addAtCenter} onClose=${() => setToolsOpen(false)} />`}
           ${tool === 'pen' && html`<${PenOverlay} pen=${pen} screenToFlowPosition=${screenToFlowPosition}
               onStroke=${(n) => setNodes((nds) => nds.concat(n))} />`}
           <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" ref=${imageInput} style=${{ display: 'none' }}
@@ -2135,21 +2460,23 @@ function Flow() {
             elevateNodesOnSelect=${false}
             onNodesDelete=${() => setSelected(null)} onEdgesDelete=${() => setSelected(null)}
             onMove=${(_, vp) => { window.__ldZoom = vp.zoom; }}
-            onMoveEnd=${(_, vp) => { window.__ldZoom = vp.zoom; if (loaded) save(); }}
+            onMoveEnd=${(_, vp) => { window.__ldZoom = vp.zoom; if (loaded) saveViewport(); }}
+            nodesDraggable=${canEdit} nodesConnectable=${canEdit} edgesReconnectable=${canEdit}
             nodeTypes=${nodeTypes} edgeTypes=${edgeTypes}
             connectionMode=${ConnectionMode.Loose}
             defaultEdgeOptions=${{ type: 'status' }}
             connectionLineStyle=${{ stroke: '#6366f1', strokeWidth: 2 }}
-            deleteKeyCode=${['Delete', 'Backspace']}
+            deleteKeyCode=${canEdit ? ['Delete', 'Backspace'] : null}
             snapToGrid=${true} snapGrid=${[10, 10]}
             minZoom=${0.02} maxZoom=${4}
             proOptions=${{ hideAttribution: true }}
           >
             <${Background} variant=${BackgroundVariant.Lines} gap=${24} lineWidth=${1} color="#e4e4e7" />
             <${GuideLines} v=${guides.v} h=${guides.h} />
+            <${CursorsLayer} cursors=${cursors} />
             ${showMap && html`<${MiniMap} pannable zoomable className="minimap" nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : n.type === 'condition' ? '#c4b5fd' : n.type === 'comment' ? '#fbbf24' : boardMiniColor(n))} position="bottom-right" />`}
             <${Panel} position="top-left" className="float-panel">
-              <${BoardHeader} board=${board} onRename=${renameBoard} onAction=${boardAction} />
+              <${BoardHeader} board=${board} onRename=${renameBoard} onAction=${boardAction} canEdit=${canEdit} />
             <//>
             <${Panel} position="top-right" className="float-panel">
               <div className="actions-card">
@@ -2162,20 +2489,26 @@ function Flow() {
                 <button className=${'ac-btn' + (showComments ? '' : ' off')} onClick=${() => setShowComments(!showComments)}
                   title=${showComments ? 'Ocultar comentários' : 'Mostrar comentários'}>
                   <${MessageCircle} size=${18} />${openComments > 0 && html`<span className="ac-count">${openComments}</span>`}</button>
-                <button className="ac-play" onClick=${runFlow} disabled=${!!run} title="Executar fluxo: roda conexões, requisições, códigos e queries na ordem das setas">
+                <button className="ac-play" onClick=${runFlow} disabled=${!canEdit || (!!run && (run.source === 'manual' || run.phase === 'running'))}
+                  title=${canEdit ? 'Executar fluxo: roda conexões, requisições, códigos e queries na ordem das setas' : 'Você tem acesso só de visualização'}>
                   <${Play} size=${15} fill="currentColor" /> <span>Executar fluxo</span></button>
+                <span className="ac-sep"></span>
+                <${PresenceStack} users=${presence} me=${CLIENT_ID} />
+                <button className="ac-share" onClick=${() => setShareOpen(true)} title="Compartilhar este quadro com outras pessoas">
+                  <${Share2} size=${15} /> <span>Compartilhar</span></button>
                 ${me && html`<${UserMenu} me=${me} onOpen=${setModal} />`}
               </div>
             <//>
             <${Panel} position="bottom-right" className="float-panel"><${ZoomBar} showMap=${showMap} setShowMap=${setShowMap} snapGuides=${snapGuides} setSnapGuides=${setSnapGuides} /><//>
             ${run && html`<${Panel} position="top-right" className="run-wrap">
               <${RunPanel} run=${run} edges=${edges} nodes=${nodes} onOk=${finishRun}
-                onStop=${() => { cancelRun.current = true; }} onSelect=${(st) => setSelected({ type: st.kind, id: st.id })} />
+                onStop=${() => { cancelRun.current = true; }}
+                onSelect=${(st) => { setRun((r) => (r ? { ...r, pinned: true } : r)); setSelected({ type: st.kind, id: st.id }); }} />
             <//>`}
             ${tool !== 'select' && html`<${Panel} position="bottom-center" className="tool-hint">
               ${tool === 'pen' ? 'Desenhe na tela · Esc para sair da caneta' : tool === 'image' ? 'Escolha a imagem' : tool === 'comment' ? 'Clique onde quer comentar · Esc cancela' : 'Clique na tela para inserir · Esc cancela'}
             <//>`}
-            ${loaded && nodes.length === 0 && !toolsOpen && html`
+            ${loaded && canEdit && nodes.length === 0 && !toolsOpen && html`
               <${Panel} position="top-center" className="empty">
                 <button className="empty-btn" onClick=${() => setToolsOpen(true)}><${Plus} size=${16} /> Abrir Ferramentas para adicionar componentes</button>
               <//>`}
@@ -2183,6 +2516,7 @@ function Flow() {
         </main>
         ${modal === 'users' && me && html`<${UsersModal} me=${me} onClose=${() => setModal(null)} />`}
         ${modal === 'password' && html`<${PasswordModal} onClose=${() => setModal(null)} />`}
+        ${shareOpen && html`<${ShareModal} boardId=${BOARD_ID} onClose=${() => setShareOpen(false)} />`}
         ${selNode?.type === 'condition' && html`<${ConditionPanel} key=${selNode.id} node=${selNode} nodes=${nodes}
             getLastResult=${lastResultFor} onChange=${(p) => updateNode(selNode.id, p)}
             onSize=${(w, h) => setNodes((nds) => nds.map((n) => (n.id === selNode.id ? { ...n, width: w, height: h, style: { ...(n.style || {}), width: w, height: h } } : n)))}

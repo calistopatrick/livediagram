@@ -1,7 +1,7 @@
 // Conta do usuário: menu (avatar), alterar senha e gerenciar usuários.
 // Usado pela tela inicial (home.js) e pelo quadro (app.js).
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Plus, Trash2, Users, Lock, LogOut, ChevronDown } from 'lucide-react';
+import { X, Plus, Trash2, Users, Lock, LogOut, ChevronDown, Link2, Eye, Pencil, Crown, Check } from 'lucide-react';
 import htm from 'htm';
 
 const html = htm.bind(React.createElement);
@@ -117,3 +117,95 @@ export function UserMenu({ me, onOpen }) {
   </div>`;
 }
 
+
+// ============================================================================
+// Compartilhar quadro (como no Miro): convidar pessoas com "Pode editar" ou "Pode visualizar"
+// ============================================================================
+export const ROLE_LABEL = { owner: 'Dono', edit: 'Pode editar', view: 'Pode visualizar', admin: 'Administrador' };
+
+export function ShareModal({ boardId, onClose, onChanged }) {
+  const [info, setInfo] = useState(null);
+  const [dir, setDir] = useState([]);
+  const [who, setWho] = useState('');
+  const [role, setRole] = useState('edit');
+  const [msg, setMsg] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const url = `/api/boards/${encodeURIComponent(boardId)}/shares`;
+  const load = () => fetch(url).then((r) => r.json()).then((d) => (d.error ? setMsg({ err: d.error }) : setInfo(d)));
+  useEffect(() => {
+    load();
+    fetch('/api/users/directory').then((r) => r.json()).then((u) => Array.isArray(u) && setDir(u));
+  }, []);
+  const taken = new Set([info?.owner?.email, ...(info?.shares || []).map((p) => p.email)]);
+  const options = dir.filter((u) => !taken.has(u.email));
+  const resolve = (text) => {
+    const t = text.trim().toLowerCase();
+    return options.find((u) => u.email.toLowerCase() === t || u.name.toLowerCase() === t || `${u.name} <${u.email}>`.toLowerCase() === t);
+  };
+  const send = async (email, r) => {
+    try { setInfo(await apiSend('POST', url, { email, role: r })); setMsg(null); onChanged?.(); }
+    catch (err) { setMsg({ err: err.message }); }
+  };
+  const invite = async (e) => {
+    e.preventDefault();
+    const u = resolve(who);
+    if (!u) { setMsg({ err: who.includes('@') ? 'Não existe conta com esse e-mail. Um administrador cria a conta no menu Usuários.' : 'Escolha uma pessoa da lista.' }); return; }
+    await send(u.email, role);
+    setWho('');
+    setMsg({ ok: `${u.name} agora ${role === 'edit' ? 'pode editar' : 'pode visualizar'} este quadro.` });
+  };
+  const copyLink = () => {
+    navigator.clipboard?.writeText(`${location.origin}/board/${boardId}`);
+    setCopied(true); setTimeout(() => setCopied(false), 1500);
+  };
+  const manage = info?.canManage;
+  const person = (p, right) => html`<div key=${p.email} className="share-row">
+    <span className="ct-avatar" style=${{ background: avatarColor(p.name) }}>${initials(p.name)}
+      ${p.online && html`<i className="online-dot" title="Com o quadro aberto agora"></i>`}</span>
+    <div className="user-info"><b>${p.name}</b><span>${p.email}</span></div>
+    ${right}
+  </div>`;
+
+  return html`<${Modal} title=${`Compartilhar${info?.board ? ` "${info.board}"` : ''}`} onClose=${onClose}>
+    ${manage && html`<form className="share-invite" onSubmit=${invite}>
+      <input list="ld-share-dir" placeholder="Nome ou e-mail de quem vai participar" value=${who} autoFocus
+        onChange=${(e) => { setWho(e.target.value); setMsg(null); }} />
+      <datalist id="ld-share-dir">${options.map((u) => html`<option key=${u.email} value=${u.email}>${u.name}</option>`)}</datalist>
+      <select value=${role} onChange=${(e) => setRole(e.target.value)}>
+        <option value="edit">Pode editar</option><option value="view">Pode visualizar</option>
+      </select>
+      <button className="btn primary" type="submit" disabled=${!who.trim()}>Convidar</button>
+    </form>`}
+    ${msg?.err && html`<div className="hint error">${msg.err}</div>`}
+    ${msg?.ok && html`<div className="hint ok">${msg.ok}</div>`}
+    <div className="section-title">Acesso ao quadro</div>
+    ${!info ? html`<div className="hint">Carregando…</div>` : html`<div className="share-list">
+      ${person(info.owner, html`<span className="role-tag owner"><${Crown} size=${12} /> Dono</span>`)}
+      ${info.shares.map((p) => person(p, manage
+        ? html`<select className="role-select" value=${p.role} onChange=${(e) => send(p.email, e.target.value === 'remove' ? '' : e.target.value)}>
+            <option value="edit">Pode editar</option><option value="view">Pode visualizar</option>
+            <option value="remove">Remover acesso</option></select>`
+        : html`<span className="role-tag">${p.role === 'edit' ? html`<${Pencil} size=${12} />` : html`<${Eye} size=${12} />`} ${ROLE_LABEL[p.role]}</span>`))}
+      ${!info.shares.length && html`<div className="hint">Ainda não compartilhado. Só ${info.owner.name} vê este quadro.</div>`}
+    </div>`}
+    <div className="share-legend">
+      <span><${Pencil} size=${12} /> <b>Pode editar</b>: mexe no quadro junto com você, ao mesmo tempo, executa o fluxo e compartilha.</span>
+      <span><${Eye} size=${12} /> <b>Pode visualizar</b>: vê o quadro e o status ao vivo, sem alterar nem executar.</span>
+    </div>
+    <div className="share-foot">
+      <button type="button" className="link-btn strong" onClick=${copyLink}>${copied ? html`<span className="lb-in"><${Check} size=${14} /> Link copiado</span>` : html`<span className="lb-in"><${Link2} size=${14} /> Copiar link do quadro</span>`}</button>
+      <span className="hint">O link só abre para quem tem acesso.</span>
+    </div>
+  <//>`;
+}
+
+// Avatares de quem está com o quadro aberto agora
+export function PresenceStack({ users, me, max = 4 }) {
+  const others = (users || []).filter((u) => u.cid !== me);
+  if (!others.length) return null;
+  const shown = others.slice(0, max);
+  return html`<div className="presence" title=${others.map((u) => `${u.name}${u.access === 'view' ? ' (visualizando)' : ''}`).join('\n')}>
+    ${shown.map((u) => html`<span key=${u.cid} className="ct-avatar presence-av" style=${{ background: avatarColor(u.name), '--c': avatarColor(u.name) }}>${initials(u.name)}</span>`)}
+    ${others.length > max && html`<span className="ct-avatar presence-av more">+${others.length - max}</span>`}
+  </div>`;
+}

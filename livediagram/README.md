@@ -139,6 +139,50 @@ ative e ligue o nó com uma seta ao primeiro passo. Ao disparar ele executa **os
 inteiro). O painel mostra a próxima execução, *Executar agora* e o histórico. Roda no servidor enquanto o
 `python app.py` estiver aberto, mesmo com o navegador fechado.
 
+O agendador mostra no quadro **a mesma animação do ▶ Executar fluxo**: quem estiver com o quadro aberto vê as setas
+acendendo passo a passo e o painel de execução ("Disparado pelo agendador"), que fecha sozinho 8 s depois de terminar
+(clique em um passo para ele ficar aberto). Sem ninguém com o quadro aberto, ele continua rodando em segundo plano.
+
+## Repositório de arquivos (nó)
+
+Em *Ferramentas → Dados → Repositório de arquivos*. Guarda os arquivos que o nó anterior exportou e mostra a lista
+no painel para **baixar pelo navegador**.
+
+1. No Python, informe o arquivo gerado em `output`:
+   ```python
+   with open(arquivo, "w", encoding="utf-8") as f:
+       f.write("\n".join(valores))
+   output = {"arquivo": arquivo, "total": len(valores)}   # ou "arquivos": [arq1, arq2]
+   ```
+2. Ligue **Python → Repositório** com uma seta (tipo *executar*).
+3. No Repositório escolha a **pasta** (vazio = `repositorio/<nome do nó>` dentro da pasta do app; pode ser
+   `C:\Exportacoes\Equipe` ou `\\servidor\relatorios`), se ele **copia**, **move** ou **só lista** a pasta,
+   o que fazer com nome repetido (manter os dois com data/hora ou substituir), filtro (`*.txt; *.csv`),
+   *Manter os últimos N* e subpastas por data.
+
+A cada execução (▶, agendador ou webhook) o arquivo vai para a pasta; o painel lista nome, tamanho e data,
+com download e exclusão. Para os próximos nós ficam `{{arquivo}}` (o mais novo), `{{arquivos}}`, `{{pasta}}` e
+`{{total_arquivos}}` — no Python `ctx["arquivo"]`. O botão de pasta abre o Explorer no computador onde o app roda.
+
+## Compartilhar e editar junto (como no Miro)
+
+- Na tela inicial, a seção **Pastas** separa **Meus projetos** (quadros que você criou) e
+  **Projetos compartilhados** (quadros que outras pessoas compartilharam com você). Administradores têm também *Todos (admin)*.
+- Botão azul **Compartilhar** no quadro (ou ⋯ → *Compartilhar* na lista): escolha a pessoa (precisa ter conta — o
+  administrador cria em *Usuários*) e a permissão:
+  - **Pode editar** – mexe no quadro ao mesmo tempo que você, executa o fluxo e pode compartilhar;
+  - **Pode visualizar** – vê o quadro e os status ao vivo, sem alterar nem executar (aparece *Somente visualização*).
+  Dá para trocar a permissão ou remover o acesso a qualquer momento (a pessoa sai do quadro na hora).
+- **Tempo real**: cada alteração é enviada em ~0,1 s para quem está com o quadro aberto. Aparecem os avatares de quem
+  está online, o **cursor** de cada pessoa com o nome e uma etiqueta no nó que ela selecionou.
+  Duas pessoas mexendo em nós diferentes não se atrapalham; no mesmo nó vale a última alteração.
+- `Ctrl+Z` desfaz só as **suas** alterações (não desfaz o que outra pessoa fez).
+- Quem recebe o quadro pode *Duplicar para Meus projetos* (cópia própria) ou *Sair do quadro*.
+- Só o dono (ou um administrador) exclui o quadro.
+
+> Para outras pessoas acessarem, o app precisa estar acessível na rede: troque para `host="0.0.0.0"` no final do
+> `app.py` e acessem `http://<IP-do-seu-PC>:8000`.
+
 ## Webhook (nó)
 
 Em *Ferramentas → Aplicações & APIs → Webhook*. Cada webhook tem uma URL própria (`/hook/<código>`) que outros sistemas
@@ -175,6 +219,7 @@ runner.py        Execução do código Python/JavaScript e das queries PostgreSQ
 auth.py          Login: usuários, senhas (hash) e sessões
 scheduler.py     Agendador: cálculo da próxima execução
 boards.py        Quadros (vários diagramas), migração e modelos
+repository.py    Nó Repositório de arquivos: copiar/mover/listar, retenção e download
 static/login.*   Tela de login
 static/home.*    Tela inicial (quadros)
 static/account.js  Menu da conta, usuários e senha
