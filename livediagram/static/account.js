@@ -1,7 +1,7 @@
 // Conta do usuário: menu (avatar), alterar senha e gerenciar usuários.
 // Usado pela tela inicial (home.js) e pelo quadro (app.js).
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Plus, Trash2, Users, Lock, LogOut, ChevronDown, Link2, Eye, Pencil, Crown, Check } from 'lucide-react';
+import { X, Plus, Trash2, Users, Lock, LogOut, ChevronDown, Link2, Eye, Pencil, Crown, Check, KeyRound } from 'lucide-react';
 import htm from 'htm';
 
 const html = htm.bind(React.createElement);
@@ -60,25 +60,63 @@ export function PasswordModal({ onClose }) {
 
 export function UsersModal({ me, onClose }) {
   const [users, setUsers] = useState([]);
-  const [f, setF] = useState({ name: '', email: '', password: '', admin: false });
+  const [lic, setLic] = useState(null);
+  const [f, setF] = useState({ name: '', email: '', password: '', admin: false, licensed: true });
   const [msg, setMsg] = useState(null);
-  const load = () => fetch('/api/auth/users').then((r) => r.json()).then((u) => Array.isArray(u) && setUsers(u));
+  const [editTotal, setEditTotal] = useState(null);
+  const load = () => {
+    fetch('/api/auth/users').then((r) => r.json()).then((u) => Array.isArray(u) && setUsers(u));
+    fetch('/api/auth/licenses').then((r) => r.json()).then((l) => l?.total != null && setLic(l));
+  };
   useEffect(() => { load(); }, []);
+  const full = lic && lic.available <= 0;
   const add = async (e) => {
     e.preventDefault();
-    try { await apiSend('POST', '/api/auth/users', f); setMsg({ ok: `Conta de ${f.name} criada. Passe o e-mail e a senha para a pessoa.` }); setF({ name: '', email: '', password: '', admin: false }); load(); }
-    catch (err) { setMsg({ err: err.message }); }
+    try {
+      await apiSend('POST', '/api/auth/users', { ...f, licensed: f.licensed && !full });
+      setMsg({ ok: f.licensed && !full ? `Conta de ${f.name} criada (1 licença usada). Passe o e-mail e a senha para a pessoa.`
+        : `Conta de ${f.name} criada SEM licença: ela só consegue entrar depois que você der uma licença.` });
+      setF({ name: '', email: '', password: '', admin: false, licensed: true }); load();
+    } catch (err) { setMsg({ err: err.message }); }
   };
   const remove = async (u) => {
-    if (!confirm(`Excluir a conta de ${u.name} (${u.email})?`)) return;
+    if (!confirm(`Excluir a conta de ${u.name} (${u.email})?${u.licensed ? ' A licença dela fica disponível.' : ''}`)) return;
     try { await apiSend('DELETE', `/api/auth/users/${encodeURIComponent(u.email)}`); load(); } catch (err) { setMsg({ err: err.message }); }
   };
+  const toggleLicense = async (u) => {
+    if (u.licensed && !confirm(`Tirar a licença de ${u.name}? A pessoa é desconectada e não consegue entrar até receber uma licença de novo.`)) return;
+    try { setLic(await apiSend('POST', `/api/auth/users/${encodeURIComponent(u.email)}/license`, { licensed: !u.licensed })); setMsg(null); load(); }
+    catch (err) { setMsg({ err: err.message }); }
+  };
+  const saveTotal = async (e) => {
+    e.preventDefault();
+    try { setLic(await apiSend('PUT', '/api/auth/licenses', { total: Number(editTotal) })); setEditTotal(null); setMsg(null); }
+    catch (err) { setMsg({ err: err.message }); }
+  };
+  const pct = lic ? Math.min(100, (lic.used / Math.max(1, lic.total)) * 100) : 0;
   return html`<${Modal} title="Usuários" onClose=${onClose}>
+    ${lic && html`<div className=${'lic-box' + (full ? ' full' : '')}>
+      <div className="lic-top">
+        <span className="lic-num"><b>${lic.used}/${lic.total}</b> licenças em uso</span>
+        <span className="lic-free">${lic.available} disponível(is)</span>
+        ${editTotal === null && html`<button type="button" className="link-btn" onClick=${() => setEditTotal(String(lic.total))}>Alterar total</button>`}
+      </div>
+      <div className="lic-bar"><span style=${{ width: `${pct}%` }}></span></div>
+      ${editTotal !== null && html`<form className="lic-edit" onSubmit=${saveTotal}>
+        <label>Total de licenças<input type="number" min=${lic.used} value=${editTotal} onChange=${(e) => setEditTotal(e.target.value)} autoFocus /></label>
+        <button className="btn primary" type="submit">Salvar</button>
+        <button className="btn" type="button" onClick=${() => setEditTotal(null)}>Cancelar</button>
+      </form>`}
+      <div className="lic-hint">Cada usuário com licença usa 1. Sem licença a pessoa não consegue entrar.</div>
+    </div>`}
     <div className="user-list">
-      ${users.map((u) => html`<div key=${u.email} className="user-row">
+      ${users.map((u) => html`<div key=${u.email} className=${'user-row' + (u.licensed ? '' : ' no-lic')}>
         <span className="ct-avatar" style=${{ background: avatarColor(u.name) }}>${initials(u.name)}</span>
         <div className="user-info"><b>${u.name}${u.email === me.email ? ' (você)' : ''}</b><span>${u.email}</span></div>
         <span className=${'role ' + u.role}>${u.role === 'admin' ? 'admin' : 'usuário'}</span>
+        <button type="button" className=${'lic-pill' + (u.licensed ? ' on' : '')} disabled=${u.email === me.email}
+          title=${u.email === me.email ? 'Você não pode tirar a sua própria licença' : u.licensed ? 'Clique para tirar a licença' : full ? 'Sem licenças disponíveis' : 'Clique para dar uma licença'}
+          onClick=${() => toggleLicense(u)}>${u.licensed ? html`<span className="lb-in"><${KeyRound} size=${12} /> Com licença</span>` : html`<span className="lb-in"><${KeyRound} size=${12} /> Sem licença</span>`}</button>
         ${u.email !== me.email && html`<button className="icon-btn" title="Excluir conta" onClick=${() => remove(u)}><${Trash2} size=${14} /></button>`}
       </div>`)}
     </div>
@@ -88,6 +126,8 @@ export function UsersModal({ me, onClose }) {
       <label>E-mail<input type="email" value=${f.email} onChange=${(e) => setF({ ...f, email: e.target.value })} /></label>
       <label>Senha inicial<input type="text" value=${f.password} onChange=${(e) => setF({ ...f, password: e.target.value })} placeholder="mínimo 6 caracteres" /></label>
       <label className="switch"><input type="checkbox" checked=${f.admin} onChange=${(e) => setF({ ...f, admin: e.target.checked })} /><span>Administrador (pode criar e excluir contas)</span></label>
+      <label className="switch"><input type="checkbox" checked=${f.licensed && !full} disabled=${full} onChange=${(e) => setF({ ...f, licensed: e.target.checked })} />
+        <span>${full ? `Sem licenças disponíveis (${lic.used}/${lic.total}) — a conta será criada sem licença` : 'Usar 1 licença (a pessoa já consegue entrar)'}</span></label>
       ${msg?.err && html`<div className="hint error">${msg.err}</div>`}
       ${msg?.ok && html`<div className="hint ok">${msg.ok}</div>`}
       <button className="btn primary" type="submit"><${Plus} size=${14} /> Criar conta</button>

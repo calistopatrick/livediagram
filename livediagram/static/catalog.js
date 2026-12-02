@@ -142,17 +142,18 @@ export const KINDS = {
     fields: [{ key: 'tech', label: 'Tecnologia', type: 'select', options: ['', 'Snowflake', 'BigQuery', 'Redshift', 'Synapse', 'Microsoft Fabric', 'ClickHouse', 'Teradata'] }, URL_F, { key: 'dbName', label: 'Database' }],
     subtitle: (d) => d.tech || '',
   },
+  // Armazenamento: mesmo painel do Repositório (tipo, caminho local/nuvem, de qual nó vêm os arquivos)
   storage: {
     name: 'Armazenamento', icon: HardDrive, color: '#78716c',
-    fields: [{ key: 'tech', label: 'Tipo', type: 'select', options: ['', 'NAS', 'SAN', 'File Share (SMB/NFS)', 'Blob Storage', 'S3', 'Backup'] }, IP, { key: 'capacity', label: 'Capacidade' }],
-    subtitle: (d) => [d.tech, d.capacity].filter(Boolean).join(' · '),
+    fields: [{ key: 'capacity', label: 'Capacidade' }],
+    subtitle: (d) => [STORAGE_TECH_SHORT[d.tech] || d.tech, shortPath(d.folder) || (d.folder ? '' : 'informe o caminho')].filter(Boolean).join(' · '),
   },
   // Repositório: guarda os arquivos exportados pelo nó anterior (ex.: Python → equipe.txt) e lista para baixar.
   // Campos configurados no painel próprio (pasta, copiar/mover, retenção).
   repository: {
     name: 'Repositório de arquivos', icon: FolderArchive, color: '#b45309', fields: [],
-    subtitle: (d) => (d.folder ? d.folder.split(/[\\/]/).filter(Boolean).slice(-2).join('/') : 'repositorio/' + (d.label || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w.-]+/g, '-'))
-      + (d.mode === 'list' ? ' · só lista' : d.mode === 'move' ? ' · move' : ''),
+    subtitle: (d) => (shortPath(d.folder) || 'repositorio/' + (d.label || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w.-]+/g, '-'))
+      + (d.source === 'none' || d.mode === 'list' ? ' · só lista' : d.mode === 'move' ? ' · move' : ''),
   },
   pipeline: {
     name: 'Pipeline / ETL', icon: Workflow, color: '#d946ef',
@@ -246,7 +247,29 @@ export const isPython = (d = {}) => ['language', 'script'].includes(d.kind) && (
 export const isPostgres = (d = {}) => d.kind === 'database' && ['postgresql', 'postgres'].includes((d.engine || '').toLowerCase());
 export const isJavaScript = (d = {}) => ['language', 'script'].includes(d.kind) && ['javascript', 'node.js', 'nodejs', 'node', 'js'].includes((d.language || '').trim().toLowerCase());
 export const isCode = (d) => isPython(d) || isJavaScript(d);
-export const isRepository = (d = {}) => d.kind === 'repository';
+// Repositório / Armazenamento
+export const STORAGE_TECHS = [
+  ['Pasta local', 'Pasta local (C:\\…)', 'local'], ['File Share (SMB/NFS)', 'Pasta de rede (SMB / NFS)', 'local'],
+  ['NAS', 'NAS', 'local'], ['SAN', 'SAN', 'local'], ['Backup', 'Backup', 'local'],
+  ['Azure Blob Storage', 'Azure Blob Storage', 'azure'], ['AWS S3', 'AWS S3', 's3'],
+  ['S3 compatível (GCS, MinIO, R2)', 'S3 compatível (Google Cloud Storage, MinIO, R2)', 's3'],
+];
+const STORAGE_TECH_SHORT = { 'Azure Blob Storage': 'Azure Blob', 'Blob Storage': 'Azure Blob', 'File Share (SMB/NFS)': 'Rede', 'S3 compatível (GCS, MinIO, R2)': 'S3' };
+export const storageBackend = (d = {}) => {
+  const f = (d.folder || '').trim().toLowerCase();
+  if (f.startsWith('s3://') || f.startsWith('gs://')) return 's3';
+  if (f.includes('.blob.core.windows.net')) return 'azure';
+  return { 'Azure Blob Storage': 'azure', 'Blob Storage': 'azure', 'AWS S3': 's3', S3: 's3', 'S3 compatível (GCS, MinIO, R2)': 's3' }[d.tech] || 'local';
+};
+function shortPath(p) {
+  if (!p) return '';
+  const clean = p.split('?')[0].replace(/^https?:\/\/([^.]+)\.blob\.core\.windows\.net\//, '$1/');
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return (parts.length > 2 ? '…/' : '') + parts.slice(-2).join('/');
+}
+export const isStore = (d = {}) => d.kind === 'repository' || d.kind === 'storage';
+// executável no fluxo: Repositório sempre; Armazenamento quando tem caminho
+export const isRepository = (d = {}) => d.kind === 'repository' || (d.kind === 'storage' && !!(d.folder || '').trim());
 export const isRunnable = (d) => isCode(d) || isPostgres(d) || isRepository(d);
 
 // Sugere o tipo de teste ao conectar, conforme o destino
@@ -255,7 +278,7 @@ export const TRIGGER_KINDS = ['webhook', 'schedule'];
 export function suggestCheck(kind, data = {}, sourceKind = '') {
   // ligação saindo de um gatilho (Webhook / Agendador) só indica a ordem: sem teste
   if (TRIGGER_KINDS.includes(sourceKind) || TRIGGER_KINDS.includes(kind)) return 'none';
-  if (isCode({ ...data, kind }) || kind === 'repository') return 'run';
+  if (isCode({ ...data, kind }) || isRepository({ ...data, kind })) return 'run';
   if (['api', 'web', 'service', 'function', 'databricks', 'warehouse', 'kubernetes', 'pipeline'].includes(kind)) return 'http';
   if (['database', 'queue'].includes(kind)) return 'tcp';
   return 'ping';

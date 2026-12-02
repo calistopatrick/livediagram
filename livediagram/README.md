@@ -143,26 +143,73 @@ O agendador mostra no quadro **a mesma animação do ▶ Executar fluxo**: quem 
 acendendo passo a passo e o painel de execução ("Disparado pelo agendador"), que fecha sozinho 8 s depois de terminar
 (clique em um passo para ele ficar aberto). Sem ninguém com o quadro aberto, ele continua rodando em segundo plano.
 
-## Repositório de arquivos (nó)
+## Repositório de arquivos e Armazenamento (nós)
 
-Em *Ferramentas → Dados → Repositório de arquivos*. Guarda os arquivos que o nó anterior exportou e mostra a lista
-no painel para **baixar pelo navegador**.
+Os dois ficam em *Ferramentas → Dados* e usam o mesmo painel. Eles guardam os arquivos que um nó anterior
+exportou e mostram a lista para **baixar pelo navegador**.
+- **Repositório de arquivos**: o caminho é opcional (vazio = `repositorio/<nome do nó>` dentro da pasta do app).
+- **Armazenamento**: o **caminho é obrigatório**. Sem caminho ele é só um desenho e não executa (os quadros antigos continuam iguais).
 
-1. No Python, informe o arquivo gerado em `output`:
-   ```python
-   with open(arquivo, "w", encoding="utf-8") as f:
-       f.write("\n".join(valores))
-   output = {"arquivo": arquivo, "total": len(valores)}   # ou "arquivos": [arq1, arq2]
-   ```
-2. Ligue **Python → Repositório** com uma seta (tipo *executar*).
-3. No Repositório escolha a **pasta** (vazio = `repositorio/<nome do nó>` dentro da pasta do app; pode ser
-   `C:\Exportacoes\Equipe` ou `\\servidor\relatorios`), se ele **copia**, **move** ou **só lista** a pasta,
-   o que fazer com nome repetido (manter os dois com data/hora ou substituir), filtro (`*.txt; *.csv`),
-   *Manter os últimos N* e subpastas por data.
+**Tipo e caminho**
 
-A cada execução (▶, agendador ou webhook) o arquivo vai para a pasta; o painel lista nome, tamanho e data,
-com download e exclusão. Para os próximos nós ficam `{{arquivo}}` (o mais novo), `{{arquivos}}`, `{{pasta}}` e
-`{{total_arquivos}}` — no Python `ctx["arquivo"]`. O botão de pasta abre o Explorer no computador onde o app roda.
+| Tipo | Caminho | Credencial |
+|---|---|---|
+| Pasta local, Pasta de rede (SMB/NFS), NAS, SAN, Backup | `C:\Exportacoes\Equipe` ou `\\servidor\relatorios` | — |
+| Azure Blob Storage | `https://<conta>.blob.core.windows.net/<container>/<pasta>` | Token SAS do container (ler, adicionar, criar, gravar, excluir, listar) |
+| AWS S3 | `s3://<bucket>/<pasta>` | Access Key / Secret (vazio = credenciais do ambiente) + região |
+| S3 compatível (Google Cloud Storage, MinIO, R2) | `s3://<bucket>/<pasta>` + endpoint, ou `gs://<bucket>/<pasta>` | Chave HMAC |
+
+S3 precisa de `pip install boto3`. Caminho e credenciais aceitam variáveis, ex. `{{env.AZURE_SAS}}`
+(assim a senha não fica salva no quadro).
+
+**Arquivos de**: escolha de onde vem o arquivo:
+- *Nó anterior (automático)*: o nó mais próximo, antes na seta, que informou um arquivo;
+- um nó específico (ex.: *Python Vendas*). Se ele ainda não executou, executa antes;
+- *Nenhum*: não recebe nada, só lista o que já está no caminho.
+
+No Python, informe o arquivo em `output`:
+```python
+output = {"arquivo": arquivo, "total": len(valores)}   # ou "arquivos": [arq1, arq2]
+```
+
+Outras opções: copiar ou mover (na nuvem: enviar cópia ou enviar e apagar o local), nome repetido (manter os dois
+com data/hora ou substituir), filtro (`*.txt; *.csv`), *Manter os últimos N* e subpastas por data. Para os próximos nós ficam
+`{{arquivo}}`, `{{arquivos}}`, `{{pasta}}` e `{{total_arquivos}}`.
+
+## Barra lateral (como no Miro)
+
+- **No quadro:** o ☰ do cartão do topo abre a barra lateral e o ícone ▯ dela esconde de novo.
+  - Ela traz Início, Favoritos, Buscar, Meus projetos, Projetos compartilhados e os Espaços com os quadros de cada um. O quadro atual fica destacado.
+  - O **+** cria um quadro novo.
+  - Com a barra aberta, o cartão do topo mostra só o nome do quadro.
+- **Na tela inicial:** o ícone ▯ ao lado do logo esconde a barra e o ☰ traz de volta.
+- O app lembra se você deixou a barra aberta ou fechada.
+
+## Espaços e grupos (como no Miro)
+
+Na barra lateral da tela inicial, em **Espaços → +**:
+- **Espaço em branco** cria um espaço para juntar quadros;
+- **Grupo** cria um grupo que junta vários espaços (clique no nome para abrir ou fechar).
+
+Para colocar um quadro num espaço, **arraste o quadro da lista para o espaço** ou use ⋯ → *Mover para espaço*.
+Um quadro criado com o espaço aberto já nasce dentro dele. Cada pessoa organiza os próprios espaços.
+Excluir um espaço não apaga os quadros, e excluir um grupo não apaga os espaços.
+
+## Licenças
+
+- O total fica em `licencas.json`. Na primeira execução ele é criado com 10 licenças, ou com o número de usuários que já existem, se for maior.
+- Cada usuário com licença usa 1. O painel **Usuários** mostra `8/10 licenças em uso`, as disponíveis e o link *Alterar total*.
+- **Criar conta:** usa uma licença. Se acabarem, a conta só pode ser criada sem licença.
+- **Tirar a licença** (clique em *Com licença*): a pessoa é desconectada na hora e, ao tentar entrar, vê
+  *"Não há licença disponível para o seu perfil. Fale com um administrador."* Clique em *Sem licença* para devolver.
+- **Excluir uma conta** libera a licença dela.
+- Não dá para tirar a própria licença, nem reduzir o total abaixo do número de licenças em uso.
+
+## Barrinha de distância (como no Miro)
+
+Ao arrastar um elemento, quando o espaço até o vizinho fica igual a outro espaço da mesma linha ou coluna,
+ele encaixa e aparecem as barrinhas azuis |——| em cada espaço igual. Isso também funciona para centralizar entre dois elementos.
+Segure **Alt** para arrastar livre.
 
 ## Compartilhar e editar junto (como no Miro)
 
@@ -219,7 +266,8 @@ runner.py        Execução do código Python/JavaScript e das queries PostgreSQ
 auth.py          Login: usuários, senhas (hash) e sessões
 scheduler.py     Agendador: cálculo da próxima execução
 boards.py        Quadros (vários diagramas), migração e modelos
-repository.py    Nó Repositório de arquivos: copiar/mover/listar, retenção e download
+repository.py    Nós Repositório / Armazenamento: pasta local, Azure Blob e S3; retenção e download
+spaces.py        Espaços e grupos da tela inicial (spaces.json)
 static/login.*   Tela de login
 static/home.*    Tela inicial (quadros)
 static/account.js  Menu da conta, usuários e senha

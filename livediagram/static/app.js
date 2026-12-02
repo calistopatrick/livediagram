@@ -7,11 +7,12 @@ import {
 } from '@xyflow/react';
 import { Search, Download, Upload, Trash2, Play, X, Copy, Activity, Plus, Eye, EyeOff, Square, Terminal, KeyRound, RefreshCw, GitBranch, ImagePlus, Zap, Check, MessageCircle, RotateCcw, Clock, ChevronDown, ChevronRight, CalendarClock, Menu, MoreVertical, Minus, Maximize, Map as MapIcon, Pencil, Home, RadioTower, Link2, AlignCenterVertical, Scaling, Share2, FolderOpen, FolderArchive } from 'lucide-react';
 import htm from 'htm';
-import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isJavaScript, isCode, isPostgres, isRunnable, isRepository, TRIGGER_KINDS } from './catalog.js';
+import { KINDS, SIDEBAR, colorFor, suggestCheck, LANGUAGE_ABBR, isPython, isJavaScript, isCode, isPostgres, isRunnable, isRepository, isStore, storageBackend, STORAGE_TECHS, TRIGGER_KINDS } from './catalog.js';
 
 const BOARD_ID = decodeURIComponent(location.pathname.split('/')[2] || '');
 import { boardNodeTypes, createBoardNode, boardMiniColor, BoardTools, PenOverlay } from './board.js';
 import { initials, avatarColor, Modal, apiSend, PasswordModal, UsersModal, UserMenu, ShareModal, PresenceStack, ROLE_LABEL } from './account.js';
+import { BoardSidebar } from './sidebar.js';
 
 const html = htm.bind(React.createElement);
 
@@ -515,6 +516,54 @@ const nodeBox = (n, pos) => {
   const w = n.measured?.width ?? n.width ?? 0, h = n.measured?.height ?? n.height ?? 0;
   return { l: x, r: x + w, cx: x + w / 2, t: y, b: y + h, cy: y + h / 2, w, h };
 };
+// ---------------------------------------------------------------------------
+// Distância igual (como no Miro): ao arrastar, se o espaço até o vizinho fica igual a outro
+// espaço da mesma linha/coluna, encaixa e mostra as barrinhas |——| em cada espaço igual.
+// ---------------------------------------------------------------------------
+const overlapLen = (a1, a2, b1, b2) => Math.min(a2, b2) - Math.max(a1, b1);
+function spacingAxis(a, boxes, limit, H) {
+  // H = true: espaços na horizontal (mesma linha). Nomes genéricos: lo/hi = esquerda/direita ou topo/base
+  const lo = (b) => (H ? b.l : b.t), hi = (b) => (H ? b.r : b.b), c = (b) => (H ? b.cx : b.cy);
+  const plo = (b) => (H ? b.t : b.l), phi = (b) => (H ? b.b : b.r);     // eixo perpendicular
+  const size = H ? a.w : a.h;
+  const sameRow = (x, y) => overlapLen(plo(x), phi(x), plo(y), phi(y)) > 0;
+  const row = boxes.filter((b) => sameRow(a, b));
+  const before = (x, pool) => pool.filter((b) => c(b) < c(x) && hi(b) <= lo(x) + limit && b !== x)
+    .reduce((best, b) => (!best || hi(b) > hi(best) ? b : best), null);
+  const after = (x, pool) => pool.filter((b) => c(b) > c(x) && lo(b) >= hi(x) - limit && b !== x)
+    .reduce((best, b) => (!best || lo(b) < lo(best) ? b : best), null);
+  const L = before(a, row), R = after(a, row);
+  const LL = L && before(L, boxes.filter((b) => sameRow(L, b))), RR = R && after(R, boxes.filter((b) => sameRow(R, b)));
+  const cands = [];
+  if (L && R && lo(R) - hi(L) > size) {                       // no meio de dois: espaços iguais dos dois lados
+    const at = (hi(L) + lo(R) - size) / 2;
+    cands.push({ at, pairs: [[L, 'A'], ['A', R]] });
+  }
+  if (L && LL && lo(L) - hi(LL) > 1) {                         // mesmo espaço que já existe à esquerda/acima
+    cands.push({ at: hi(L) + (lo(L) - hi(LL)), pairs: [[LL, L], [L, 'A']] });
+  }
+  if (R && RR && lo(RR) - hi(R) > 1) {                         // mesmo espaço que já existe à direita/abaixo
+    cands.push({ at: lo(R) - (lo(RR) - hi(R)) - size, pairs: [['A', R], [R, RR]] });
+  }
+  let best = null;
+  for (const k of cands) {
+    const d = Math.abs(k.at - lo(a));
+    if (d < limit && (!best || d < best.d)) best = { ...k, d, shift: k.at - lo(a) };
+  }
+  return best;
+}
+function spacingBars(pairs, a, H) {
+  return pairs.map(([p, q]) => {
+    const P = p === 'A' ? a : p, Q = q === 'A' ? a : q;
+    if (H) {
+      const y = (Math.max(P.t, Q.t) + Math.min(P.b, Q.b)) / 2;
+      return { h: true, x1: P.r, x2: Q.l, y };
+    }
+    const x = (Math.max(P.l, Q.l) + Math.min(P.r, Q.r)) / 2;
+    return { h: false, y1: P.b, y2: Q.t, x };
+  });
+}
+
 function alignGuides(change, nodes, zoom) {
   const node = nodes.find((n) => n.id === change.id);
   if (!node || !change.position) return null;
@@ -522,8 +571,7 @@ function alignGuides(change, nodes, zoom) {
   const limit = 6 / Math.max(zoom, 0.05);            // 6 px na tela, em qualquer zoom
   let bestV = { d: limit, x: null, shift: 0, kind: '' }, bestH = { d: limit, y: null, shift: 0, kind: '' };
   const visible = (n) => n.id !== node.id && !n.selected && !n.hidden && n.type !== 'comment' && n.type !== 'draw';
-  const vs = [];
-  const hs = [];
+  const boxes = [];
   for (const n of nodes) {
     if (!visible(n)) continue;
     const b = nodeBox(n);
@@ -542,21 +590,38 @@ function alignGuides(change, nodes, zoom) {
         if (d < bestH.d) bestH = { d, y: by, shift: by - ay, kind };
       }
     }
-    vs.push(b); hs.push(b);
+    if (n.type !== 'frame') boxes.push(b);            // frame contém os outros: não entra na distância
   }
-  if (bestV.x === null && bestH.y === null) return { v: null, h: null, position: change.position };
-  return {
-    v: bestV.x, h: bestH.y,
-    position: { x: change.position.x + (bestV.x !== null ? bestV.shift : 0), y: change.position.y + (bestH.y !== null ? bestH.shift : 0) },
-  };
+  // 1) alinhamento decide primeiro o eixo perpendicular; 2) distância igual no outro eixo
+  let dx = bestV.x !== null ? bestV.shift : 0, dy = bestH.y !== null ? bestH.shift : 0;
+  let v = bestV.x, h = bestH.y;
+  const moved = () => nodeBox(node, { x: change.position.x + dx, y: change.position.y + dy });
+  const sx = spacingAxis(moved(), boxes, limit, true);
+  if (sx && (v === null || Math.abs(sx.shift) <= Math.abs(bestV.shift) + 0.5)) { dx += sx.shift - (v !== null ? bestV.shift : 0); v = null; }
+  const sy = spacingAxis(moved(), boxes, limit, false);
+  if (sy && (h === null || Math.abs(sy.shift) <= Math.abs(bestH.shift) + 0.5)) { dy += sy.shift - (h !== null ? bestH.shift : 0); h = null; }
+  const fin = moved();
+  const bars = [...(sx && v === null ? spacingBars(sx.pairs, fin, true) : []), ...(sy && h === null ? spacingBars(sy.pairs, fin, false) : [])];
+  return { v, h, bars, position: { x: change.position.x + dx, y: change.position.y + dy } };
 }
 
-function GuideLines({ v, h }) {
+function GuideLines({ v, h, bars }) {
   const { x, y, zoom } = useViewport();
-  if (v === null && h === null) return null;
+  if (v === null && h === null && !bars?.length) return null;
+  const T = 5;                                          // meia altura do tracinho das pontas
   return html`<svg className="guide-lines">
     ${v !== null && html`<line x1=${v * zoom + x} x2=${v * zoom + x} y1="0" y2="100%" />`}
     ${h !== null && html`<line y1=${h * zoom + y} y2=${h * zoom + y} x1="0" x2="100%" />`}
+    ${(bars || []).map((b, i) => {
+      if (b.h) {
+        const x1 = b.x1 * zoom + x, x2 = b.x2 * zoom + x, yy = b.y * zoom + y;
+        return html`<g key=${i} className="dist-bar"><line x1=${x1} x2=${x2} y1=${yy} y2=${yy} />
+          <line x1=${x1} x2=${x1} y1=${yy - T} y2=${yy + T} /><line x1=${x2} x2=${x2} y1=${yy - T} y2=${yy + T} /></g>`;
+      }
+      const y1 = b.y1 * zoom + y, y2 = b.y2 * zoom + y, xx = b.x * zoom + x;
+      return html`<g key=${i} className="dist-bar"><line y1=${y1} y2=${y2} x1=${xx} x2=${xx} />
+        <line y1=${y1} y2=${y1} x1=${xx - T} x2=${xx + T} /><line y1=${y2} y2=${y2} x1=${xx - T} x2=${xx + T} /></g>`;
+    })}
   </svg>`;
 }
 
@@ -686,7 +751,7 @@ function CursorsLayer({ cursors }) {
   </div>`;
 }
 
-function BoardHeader({ board, onRename, onAction, canEdit }) {
+function BoardHeader({ board, onRename, onAction, canEdit, sideOpen, onSide }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(board?.name || '');
   const [menu, setMenu] = useState(false);
@@ -700,11 +765,13 @@ function BoardHeader({ board, onRename, onAction, canEdit }) {
   const commit = () => { setEditing(false); if (name.trim() && name.trim() !== board?.name) onRename(name.trim()); else setName(board?.name || ''); };
   const item = (id, icon, label, danger) => html`<button className=${danger ? 'danger' : ''} onClick=${() => { setMenu(false); onAction(id); }}>${icon} ${label}</button>`;
   return html`<div className="board-card" ref=${ref}>
-    <a className="bc-btn" href="/" title="Voltar para o início"><${Menu} size=${18} /></a>
-    <a className="bc-logo" href="/" title="Live Diagram">
-      <span className="logo-mark"><${Activity} size=${15} color="white" strokeWidth=${2.6} /></span>
-    </a>
-    <span className="bc-sep"></span>
+    ${!sideOpen && html`<${React.Fragment}>
+      <button className="bc-btn" title="Mostrar a barra lateral" onClick=${onSide}><${Menu} size=${18} /></button>
+      <a className="bc-logo" href="/" title="Live Diagram – voltar para o início">
+        <span className="logo-mark"><${Activity} size=${15} color="white" strokeWidth=${2.6} /></span>
+      </a>
+      <span className="bc-sep"></span>
+    <//>`}
     <span className="bc-board-icon" style=${{ background: board?.color || '#4f46e5' }}></span>
     ${editing
       ? html`<input className="bc-name-input" autoFocus value=${name} onChange=${(e) => setName(e.target.value)}
@@ -1077,62 +1144,113 @@ function WebhookSection({ node, set, result, onTest, testing }) {
 const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 const fmtDate = (ts) => new Date(ts * 1000).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-function RepositorySection({ node, set, result, upstream, readOnly }) {
+const PATH_HINT = {
+  local: { ph: 'C:\\Exportacoes\\Equipe   ou   \\\\servidor\\relatorios',
+    hint: 'Pasta no computador onde o python app.py roda, ou pasta de rede (\\\\servidor\\compartilhamento\\pasta).' },
+  azure: { ph: 'https://<conta>.blob.core.windows.net/<container>/<pasta>',
+    hint: 'URL do container no Azure Portal (Contas de armazenamento → Containers → Propriedades), mais a pasta.' },
+  s3: { ph: 's3://<bucket>/<pasta>',
+    hint: 'Bucket e pasta. Google Cloud Storage: gs://<bucket>/<pasta> com chave HMAC (Configurações → Interoperabilidade).' },
+};
+
+function RepositorySection({ node, set, result, upstream, readOnly, allNodes }) {
   const d = node.data;
+  const storage = d.kind === 'storage';
+  const backend = storageBackend(d);
+  const cloud = backend !== 'local';
+  const source = d.mode === 'list' ? 'none' : (d.source || 'auto');
   const [list, setList] = useState(null);
   const [err, setErr] = useState('');
   const [q, setQ] = useState('');
   const load = () => fetch(`/api/repo/${encodeURIComponent(node.id)}/files`).then((r) => r.json())
-    .then((x) => { if (x.error) { setErr(x.error); } else { setErr(''); setList(x); } })
+    .then((x) => { if (x.error) { setErr(x.error); setList(null); } else { setErr(''); setList(x); } })
     .catch((e) => setErr(String(e)));
   // recarrega quando muda a configuração (o servidor recebe a alteração em ~0,1 s) ou quando o nó executa
-  useEffect(() => { const t = setTimeout(load, 500); return () => clearTimeout(t); }, [node.id, d.folder, d.pattern, result?.checked_at]);
+  useEffect(() => { setErr(''); const t = setTimeout(load, 600); return () => clearTimeout(t); },
+    [node.id, d.folder, d.tech, d.pattern, d.sas, d.accessKey, d.secretKey, d.endpoint, d.region, result?.checked_at]);
   const remove = async (f) => {
-    if (!confirm(`Apagar "${f.name}" da pasta do repositório?`)) return;
+    if (!confirm(`Apagar "${f.name}" do ${cloud ? 'armazenamento na nuvem' : 'caminho'}?`)) return;
     try { setList(await apiSend('DELETE', `/api/repo/${encodeURIComponent(node.id)}/files?name=${encodeURIComponent(f.name)}`)); }
     catch (e) { alert(e.message); }
   };
   const openFolder = () => apiSend('POST', `/api/repo/${encodeURIComponent(node.id)}/open`).catch((e) => alert(e.message));
-  const sources = upstream.filter((n) => isCode(n.data) || isPostgres(n.data) || HTTP_KINDS.includes(n.data.kind) || n.data.kind === 'webhook');
+  // nós que podem informar arquivos (o que vem antes na seta)
+  const producers = upstream.filter((n) => n.type === 'device' && !TRIGGER_KINDS.includes(n.data.kind) && n.data.kind !== 'webhook'
+    && (isCode(n.data) || isPostgres(n.data) || HTTP_KINDS.includes(n.data.kind) || isStore(n.data)));
+  const chosen = source !== 'auto' && source !== 'none' ? (allNodes || []).find((n) => n.id === source) : null;
+  const sourceOptions = [
+    ['auto', producers.length ? `Nó anterior (automático: ${nodeName(producers[0])})` : 'Nó anterior (automático)'],
+    ...producers.map((n) => [n.id, `${nodeName(n)}${isPython(n.data) ? ' · Python' : isJavaScript(n.data) ? ' · JavaScript' : isPostgres(n.data) ? ' · PostgreSQL' : ''}`]),
+    ...(source !== 'auto' && source !== 'none' && !producers.some((n) => n.id === source)
+      ? [[source, chosen ? `${nodeName(chosen)} (não está ligado antes deste nó)` : 'Nó removido — escolha outro']] : []),
+    ['none', 'Nenhum — só mostrar o que já está no caminho'],
+  ];
   const files = (list?.files || []).filter((f) => !q || f.name.toLowerCase().includes(q.toLowerCase()));
   const dl = (f) => `/api/repo/${encodeURIComponent(node.id)}/download?name=${encodeURIComponent(f.name)}`;
+  const noPath = storage && !(d.folder || '').trim();
+  const pathInfo = PATH_HINT[backend];
+  const techValue = d.tech === 'Blob Storage' ? 'Azure Blob Storage' : d.tech === 'S3' ? 'AWS S3' : (d.tech || (cloud ? '' : 'Pasta local'));
 
   return html`<${React.Fragment}>
-    <div className="section-title">Repositório</div>
-    <div className="repo-explain"><${FolderArchive} size=${16} />
-      <div>Guarda os arquivos que o nó anterior gerou${sources.length ? html`<span> (<b>${sources.map((n) => nodeName(n)).join(', ')}</b>)</span>` : ''} e deixa a lista aqui para baixar.
-      No Python, informe o caminho em <code>output = {"arquivo": arquivo}</code> (ou <code>"arquivos": [...]</code>).</div></div>
+    <div className="section-title">${storage ? 'Armazenamento' : 'Repositório'}</div>
+    <label>Tipo<${Select} value=${techValue} onChange=${set('tech')}
+      options=${STORAGE_TECHS.map(([v, label]) => [v, label])} /></label>
+    <label><span>Caminho${storage ? html`<span className="req"> *</span>` : ''}</span>
+      <input value=${d.folder || ''} onChange=${(e) => set('folder')(e.target.value)}
+        className=${noPath ? 'warn' : ''}
+        placeholder=${storage || cloud ? pathInfo.ph : 'vazio = repositorio\\' + ((d.label || 'repositorio').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w.-]+/g, '-').toLowerCase()) + ' (dentro da pasta do app)'} /></label>
+    <div className="hint">${pathInfo.hint} Aceita variáveis, ex.: <code>${'{{env.PASTA_EXPORT}}'}</code>.</div>
+
+    ${backend === 'azure' && html`<label>Token SAS do container
+      <input type="password" autoComplete="off" value=${d.sas || ''} onChange=${(e) => set('sas')(e.target.value)} placeholder="sv=2022-11-02&ss=b&sp=racwdl&sig=…   ou {{env.AZURE_SAS}}" /></label>
+      <div className="hint">Gere em Container → <b>Tokens de acesso compartilhado</b> com Ler, Adicionar, Criar, Gravar, Excluir e Listar.</div>`}
+    ${backend === 's3' && html`<${React.Fragment}>
+      <div className="row">
+        <label>Access Key ID<input autoComplete="off" value=${d.accessKey || ''} onChange=${(e) => set('accessKey')(e.target.value)} placeholder="{{env.AWS_ACCESS_KEY_ID}}" /></label>
+        <label>Secret Access Key<input type="password" autoComplete="off" value=${d.secretKey || ''} onChange=${(e) => set('secretKey')(e.target.value)} placeholder="{{env.AWS_SECRET_ACCESS_KEY}}" /></label>
+      </div>
+      <div className="row">
+        <label>Região<input value=${d.region || ''} onChange=${(e) => set('region')(e.target.value)} placeholder="sa-east-1" /></label>
+        <label>Endpoint<input value=${d.endpoint || ''} onChange=${(e) => set('endpoint')(e.target.value)}
+          placeholder=${d.tech === 'AWS S3' ? 'vazio (AWS)' : 'https://storage.googleapis.com'} /></label>
+      </div>
+      <div className="hint">Chaves vazias = credenciais do ambiente (<code>AWS_ACCESS_KEY_ID</code>, <code>~/.aws</code>). Endpoint só para S3 compatível (MinIO, R2, GCS). Precisa do <code>pip install boto3</code>.</div>
+    <//>`}
+
+    <label>Arquivos de<${Select} value=${source} onChange=${(v) => onSource(v)} options=${sourceOptions} /></label>
+    <div className="hint">${source === 'none'
+      ? 'Não recebe arquivos: só lista o que já existe no caminho (para baixar ou para os próximos nós usarem {{arquivo}}).'
+      : html`<span>Pega o arquivo que ${source === 'auto' ? 'o nó anterior' : html`<b>${chosen ? nodeName(chosen) : 'o nó escolhido'}</b>`} informou. No Python: <code>output = {"arquivo": arquivo}</code> (ou <code>"arquivos": [...]</code>).</span>`}</div>
+    ${source !== 'none' && html`<div className="row">
+      <label>Ao executar<${Select} value=${d.mode === 'move' ? 'move' : 'copy'} onChange=${set('mode')} options=${[
+        ['copy', cloud ? 'Enviar uma cópia' : 'Copiar o arquivo'], ['move', cloud ? 'Enviar e apagar o local' : 'Mover o arquivo']]} /></label>
+      <label>Se já existir<${Select} value=${d.conflict || 'version'} onChange=${set('conflict')} options=${[
+        ['version', 'Manter os dois (adiciona data/hora)'], ['replace', 'Substituir']]} /></label>
+    </div>`}
+
     <div className="repo-head">
       <b>Arquivos</b>
-      ${list && html`<span className="muted">${list.total} · ${fmtSize(list.size || 0)}</span>`}
+      ${list && !noPath && !err && html`<span className="muted">${list.total} · ${fmtSize(list.size || 0)}</span>`}
       <span className="grow"></span>
-      ${!readOnly && html`<button type="button" className="icon-btn" title="Abrir a pasta no Explorer (no computador do servidor)" onClick=${openFolder}><${FolderOpen} size=${14} /></button>`}
+      ${!readOnly && !cloud && !noPath && html`<button type="button" className="icon-btn" title="Abrir a pasta no Explorer (no computador do servidor)" onClick=${openFolder}><${FolderOpen} size=${14} /></button>`}
       <button type="button" className="icon-btn" title="Atualizar" onClick=${load}><${RefreshCw} size=${14} /></button>
     </div>
-    ${list?.folder && html`<div className="repo-path" title=${list.folder}>${list.folder}</div>`}
+    ${noPath && html`<div className="hint">Informe o caminho acima para ver e guardar arquivos.</div>`}
+    ${list?.folder && !noPath && !err && html`<div className="repo-path" title=${list.folder}>${list.folder}</div>`}
     ${err && html`<div className="hint error">${err}</div>`}
-    ${list && !list.exists && html`<div className="hint">A pasta ainda não existe — ela é criada na primeira execução.</div>`}
+    ${list && !noPath && !list.exists && html`<div className="hint">A pasta ainda não existe — ela é criada na primeira execução.</div>`}
     ${list?.total > 8 && html`<input className="repo-search" placeholder="Buscar arquivo" value=${q} onChange=${(e) => setQ(e.target.value)} />`}
-    ${list?.exists && html`<div className="repo-files">
-      ${files.length === 0 && html`<div className="hint">${q ? 'Nenhum arquivo com esse nome.' : 'Pasta vazia.'}</div>`}
-      ${files.slice(0, 100).map((f) => html`<div key=${f.name} className=${'repo-file' + ((result?.saved || []).includes(f.name.split('/').pop()) ? ' fresh' : '')}>
+    ${list?.exists && !noPath && !err && html`<div className="repo-files">
+      ${files.length === 0 && html`<div className="hint">${q ? 'Nenhum arquivo com esse nome.' : 'Nenhum arquivo ainda.'}</div>`}
+      ${files.slice(0, 100).map((f) => html`<div key=${f.name} className=${'repo-file' + ((result?.saved || []).includes(f.name) ? ' fresh' : '')}>
         <a href=${dl(f)} download title=${`Baixar ${f.name}`}><${Download} size=${14} /><span className="repo-name">${f.name}</span></a>
         <span className="repo-meta">${fmtSize(f.size)} · ${fmtDate(f.modified)}</span>
         ${!readOnly && html`<button type="button" className="icon-btn" title="Apagar arquivo" onClick=${() => remove(f)}><${Trash2} size=${13} /></button>`}
       </div>`)}
       ${list.total > list.files.length && html`<div className="hint">Mostrando os ${list.files.length} mais recentes de ${list.total}.</div>`}
     </div>`}
-    <div className="section-title">Configuração do repositório</div>
-    <label>Pasta do repositório
-      <input value=${d.folder || ''} onChange=${(e) => set('folder')(e.target.value)}
-        placeholder=${'vazio = repositorio\\' + ((d.label || 'repositorio').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w.-]+/g, '-').toLowerCase()) + ' (dentro da pasta do app)'} /></label>
-    <div className="hint">Caminho no computador onde o <code>python app.py</code> roda. Ex.: <code>${'C:\\Exportacoes\\Equipe'}</code> ou <code>${'\\\\servidor\\relatorios'}</code>.</div>
-    <div className="row">
-      <label>Ao executar<${Select} value=${d.mode || 'copy'} onChange=${set('mode')} options=${[
-        ['copy', 'Copiar o arquivo para a pasta'], ['move', 'Mover o arquivo para a pasta'], ['list', 'Só listar a pasta']]} /></label>
-      <label>Se já existir<${Select} value=${d.conflict || 'version'} onChange=${set('conflict')} options=${[
-        ['version', 'Manter os dois (adiciona data/hora)'], ['replace', 'Substituir']]} /></label>
-    </div>
+
+    <div className="section-title">Opções</div>
     <div className="row">
       <label>Filtro<input value=${d.pattern || ''} onChange=${(e) => set('pattern')(e.target.value)} placeholder="*.txt; *.csv" /></label>
       <label>Manter os últimos<input type="number" min="0" value=${d.keep ?? ''} onChange=${(e) => set('keep')(e.target.value)} placeholder="0 = todos" /></label>
@@ -1140,8 +1258,15 @@ function RepositorySection({ node, set, result, upstream, readOnly }) {
     <label className="switch"><input type="checkbox" checked=${!!d.byDate} onChange=${(e) => set('byDate')(e.target.checked)} />
       <span>Organizar em subpastas por data (AAAA-MM-DD)</span></label>
     ${Number(d.keep) > 0 && html`<div className="hint">Depois de cada execução apaga os mais antigos e mantém só ${d.keep} arquivo(s)${d.pattern ? ` com o filtro ${d.pattern}` : ''}.</div>`}
-
   <//>`;
+
+  function onSource(v) {
+    // "Só listar" antigo ficava em mode; agora a escolha fica em source
+    const patch = { source: v };
+    if (d.mode === 'list') patch.mode = 'copy';
+    set('source')(v);
+    if (patch.mode) set('mode')(patch.mode);
+  }
 }
 
 function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChange, onResizable, onDelete, onDuplicate, onClose }) {
@@ -1154,7 +1279,7 @@ function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChan
   const [liveVars, setLiveVars] = useState(null);
   const result = localResult && (!nodeResult || localResult.checked_at >= nodeResult.checked_at) ? localResult : nodeResult;
   const upstream = useMemo(() => upstreamNodes(node.id, nodes, edges), [node.id, nodes, edges]);
-  const js = isJavaScript(d), python = isPython(d) || js, postgres = isPostgres(d), http = HTTP_KINDS.includes(d.kind), repo = isRepository(d);
+  const js = isJavaScript(d), python = isPython(d) || js, postgres = isPostgres(d), http = HTTP_KINDS.includes(d.kind), repo = isRepository(d), store = isStore(d);
   const isHook = d.kind === 'webhook', isSched = d.kind === 'schedule';
   const runTrigger = async () => {
     setRunning(true);
@@ -1215,7 +1340,7 @@ function NodePanel({ node, nodes, edges, nodeResult, trigger, onTrigTick, onChan
         ${isSched && html`<${ScheduleSection} node=${node} set=${set} trigger=${trigger} onRunNow=${runTrigger} running=${running || trigger?.running} />`}
         ${isHook && html`<${WebhookSection} node=${node} set=${set} result=${nodeResult} onTest=${testHook} testing=${running} />`}
 
-        ${repo && html`<${RepositorySection} node=${node} set=${set} result=${result} upstream=${upstream} readOnly=${readOnly} />`}
+        ${store && html`<${RepositorySection} node=${node} set=${set} result=${result} upstream=${upstream} readOnly=${readOnly} allNodes=${nodes} />`}
 
         ${(http || python || postgres || repo) && html`<div className="flow-toggle">
           <label>No "Executar fluxo"
@@ -1577,7 +1702,7 @@ function EdgePanel({ edge, nodes, edges, result, onChange, onTest, onDelete, onC
             <${CurlBox} edge=${edge} nodes=${nodes} edges=${edges} />
           <//>`}
         ${type === 'run' && html`<div className="hint">
-          ${runnable ? html`Executa ${isPython(td) ? 'o código Python' : isJavaScript(td) ? 'o código JavaScript' : isRepository(td) ? 'o repositório (guarda os arquivos do nó anterior)' : 'a query'} de <b>${nodeName(target)}</b>. Configure no próprio nó (clique nele).`
+          ${runnable ? html`Executa ${isPython(td) ? 'o código Python' : isJavaScript(td) ? 'o código JavaScript' : isRepository(td) ? (td.kind === 'storage' ? 'o armazenamento (guarda os arquivos no caminho)' : 'o repositório (guarda os arquivos do nó anterior)') : 'a query'} de <b>${nodeName(target)}</b>. Configure no próprio nó (clique nele).`
             : html`O destino não é um nó Python, PostgreSQL ou Repositório.`}
           ${check.enabled ? html` <b>Atenção:</b> com teste contínuo ele roda a cada ${check.interval || 60}s.` : ''}</div>`}
         ${type !== 'none' && html`<${React.Fragment}>
@@ -1725,7 +1850,7 @@ function RunPanel({ run, edges, nodes, onOk, onStop, onSelect }) {
 // ============================================================================
 function Flow() {
   const [nodes, setNodes, onNodesChangeBase] = useNodesState([]);
-  const [guides, setGuides] = useState({ v: null, h: null });
+  const [guides, setGuides] = useState({ v: null, h: null, bars: [] });
   const nodesRef = useRef([]);
   nodesRef.current = nodes;
   const [snapGuides, setSnapGuides] = useState(() => { try { return localStorage.getItem('ld-guides') !== '0'; } catch { return true; } });
@@ -1741,7 +1866,8 @@ function Flow() {
       const res = alignGuides(changes[0], nodesRef.current, window.__ldZoom || 1);
       if (res) {
         changes = [{ ...changes[0], position: res.position }];
-        setGuides((g) => (g.v === res.v && g.h === res.h ? g : { v: res.v, h: res.h }));
+        const bk = JSON.stringify(res.bars || []);
+        setGuides((g) => (g.v === res.v && g.h === res.h && g.bk === bk ? g : { v: res.v, h: res.h, bars: res.bars || [], bk }));
       }
     } else {
       // ao soltar: mantém o encaixe da guia (senão a grade puxaria de volta)
@@ -1750,7 +1876,7 @@ function Flow() {
         const res = alignGuides(changes[0], nodesRef.current, window.__ldZoom || 1);
         if (res) changes = [{ ...changes[0], position: res.position }];
       }
-      setGuides((g) => (g.v === null && g.h === null ? g : { v: null, h: null }));
+      setGuides((g) => (g.v === null && g.h === null && !g.bars?.length ? g : { v: null, h: null, bars: [] }));
     }
     onNodesChangeBase(changes);
   }, [onNodesChangeBase, snapGuides]);
@@ -1782,6 +1908,9 @@ function Flow() {
   const autoClose = useRef(null);
   // colaboração
   const [shareOpen, setShareOpen] = useState(false);
+  // barra lateral (como no Miro): lembra se ficou aberta
+  const [sideOpen, setSideOpen] = useState(() => { try { return localStorage.getItem('ld-side-open') === '1'; } catch { return false; } });
+  useEffect(() => { try { localStorage.setItem('ld-side-open', sideOpen ? '1' : '0'); } catch { /* sem storage */ } }, [sideOpen]);
   const [presence, setPresence] = useState([]);
   const [cursors, setCursors] = useState({});        // cid → { name, x, y, sel }
   const canEdit = !board || ['owner', 'edit', 'admin'].includes(board.access);
@@ -1968,6 +2097,7 @@ function Flow() {
         }
         if (msg.type === 'cursor') setCursors((c) => ({ ...c, [msg.cid]: { name: msg.name, x: msg.x, y: msg.y, sel: msg.sel || [] } }));
         if (msg.type === 'error' && msg.error) console.warn(msg.error);
+        if (msg.type === 'logout') { alert(msg.error || 'Sua sessão foi encerrada.'); location.href = '/login'; return; }
         if (msg.type === 'access' && (msg.email === '*' || msg.email === meRef.current?.email)) {
           if (!msg.access) { alert(msg.email === '*' ? 'Este quadro foi excluído.' : 'Seu acesso a este quadro foi removido.'); location.href = '/'; return; }
           setBoard((b) => (b ? { ...b, access: msg.access } : b));
@@ -2433,7 +2563,8 @@ function Flow() {
 
   return html`
     <${StatusCtx.Provider} value=${{ results, nodeStatus, selectEdge, runMap, nodeRun, runActive: !!run, runResultFor, allNodes: nodes, me, triggers, remoteSel, readOnly: !canEdit }}>
-      <div className=${'layout' + (canEdit ? '' : ' readonly')}>
+      <div className=${'layout' + (canEdit ? '' : ' readonly') + (sideOpen ? ' side-open' : '')}>
+        ${sideOpen && html`<${BoardSidebar} boardId=${BOARD_ID} onClose=${() => setSideOpen(false)} />`}
         <main className=${'canvas tool-' + tool.split(':')[0] + (showComments ? '' : ' hide-comments')} ref=${wrapper}
               onPointerMove=${onCanvasPointerMove} onPointerLeave=${() => presence.length > 1 && sendCursor(null, null)}>
           ${canEdit && html`<${BoardTools} tool=${tool} setTool=${(t) => { setTool(t); }} pen=${pen} setPen=${setPen} onImage=${() => pickImage()}
@@ -2472,11 +2603,11 @@ function Flow() {
             proOptions=${{ hideAttribution: true }}
           >
             <${Background} variant=${BackgroundVariant.Lines} gap=${24} lineWidth=${1} color="#e4e4e7" />
-            <${GuideLines} v=${guides.v} h=${guides.h} />
+            <${GuideLines} v=${guides.v} h=${guides.h} bars=${guides.bars} />
             <${CursorsLayer} cursors=${cursors} />
             ${showMap && html`<${MiniMap} pannable zoomable className="minimap" nodeColor=${(n) => (n.type === 'device' ? colorFor(n.data.kind, n.data) : n.type === 'condition' ? '#c4b5fd' : n.type === 'comment' ? '#fbbf24' : boardMiniColor(n))} position="bottom-right" />`}
             <${Panel} position="top-left" className="float-panel">
-              <${BoardHeader} board=${board} onRename=${renameBoard} onAction=${boardAction} canEdit=${canEdit} />
+              <${BoardHeader} board=${board} onRename=${renameBoard} onAction=${boardAction} canEdit=${canEdit} sideOpen=${sideOpen} onSide=${() => setSideOpen(true)} />
             <//>
             <${Panel} position="top-right" className="float-panel">
               <div className="actions-card">

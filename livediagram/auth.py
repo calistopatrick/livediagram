@@ -3,6 +3,8 @@ Login do Live Diagram: usuários, senhas e sessões.
 
   • users.json     → usuários (senha guardada só como hash PBKDF2, nunca em texto)
   • sessions.json  → sessões ativas (guarda só o hash do token do cookie)
+  • licencas.json  → total de licenças. Cada usuário criado usa uma licença; quem fica
+                     sem licença não consegue entrar.
 
 Os dois arquivos ficam fora do Git (.gitignore). Para recomeçar do zero
 (ex.: esqueceu a senha do único administrador), apague o users.json.
@@ -20,6 +22,13 @@ from pathlib import Path
 BASE_DIR = Path(__file__).parent
 USERS_FILE = BASE_DIR / "users.json"
 SESSIONS_FILE = BASE_DIR / "sessions.json"
+LICENSE_FILE = BASE_DIR / "licencas.json"
+DEFAULT_LICENSES = 10
+NO_LICENSE_MSG = "Não há licença disponível para o seu perfil. Fale com um administrador."
+
+
+class LicenseError(Exception):
+    """Sem licença (ao criar usuário, ao entrar ou ao reduzir o total)."""
 COOKIE = "ld_session"
 ITERATIONS = 200_000
 SESSION_SHORT = 12 * 3600          # sem "lembrar de mim"
@@ -53,7 +62,43 @@ class Auth:
         self.users: dict[str, dict] = _read(USERS_FILE, {})
         self.sessions: dict[str, dict] = _read(SESSIONS_FILE, {})
         self.failures: dict[str, list[float]] = {}   # e-mail → horários de tentativas erradas
+        lic = _read(LICENSE_FILE, {})
+        # instalação antiga: todos os usuários já existentes ficam com licença
+        self.license_total = int(lic.get("total") or max(DEFAULT_LICENSES, len(self.users)))
+        if not LICENSE_FILE.exists():
+            _write(LICENSE_FILE, {"total": self.license_total})
         self._prune()
+
+    # ------------------------------------------------------------------ licenças
+    @staticmethod
+    def licensed(u: dict | None) -> bool:
+        return bool(u) and u.get("licensed", True) is not False
+
+    def licenses(self) -> dict:
+        used = sum(1 for u in self.users.values() if self.licensed(u))
+        return {"total": self.license_total, "used": used, "available": max(0, self.license_total - used)}
+
+    def set_license_total(self, total: int) -> dict:
+        used = self.licenses()["used"]
+        if total < used:
+            raise LicenseError(f"Há {used} usuário(s) com licença. Remova licenças antes de reduzir o total para {total}.")
+        if total > 100000:
+            raise LicenseError("Total de licenças inválido.")
+        self.license_total = total
+        _write(LICENSE_FILE, {"total": total})
+        return self.licenses()
+
+    def set_licensed(self, email: str, on: bool) -> dict:
+        u = self.users[email]
+        if on and not self.licensed(u) and self.licenses()["available"] <= 0:
+            lic = self.licenses()
+            raise LicenseError(f"Sem licenças disponíveis ({lic['used']}/{lic['total']} em uso).")
+        u["licensed"] = bool(on)
+        _write(USERS_FILE, self.users)
+        if not on:                               # derruba as sessões abertas: precisa entrar de novo
+            self.sessions = {k: v for k, v in self.sessions.items() if v["email"] != email}
+            _write(SESSIONS_FILE, self.sessions)
+        return self.licenses()
 
     # ------------------------------------------------------------------ usuários
     def has_users(self) -> bool:
@@ -69,12 +114,16 @@ class Auth:
             return "A senha precisa ter pelo menos 6 caracteres."
         return None
 
-    def create_user(self, name: str, email: str, password: str, role: str = "user") -> dict:
+    def create_user(self, name: str, email: str, password: str, role: str = "user", licensed: bool = True) -> dict:
         email = email.strip().lower()
         if email in self.users:
             raise ValueError("Já existe uma conta com esse e-mail.")
+        if licensed and self.licenses()["available"] <= 0:
+            lic = self.licenses()
+            raise LicenseError(f"Sem licenças disponíveis ({lic['used']}/{lic['total']} em uso). "
+                               "Aumente o total ou tire a licença de alguém.")
         salt = secrets.token_bytes(16)
-        self.users[email] = {"name": name.strip(), "email": email, "role": role,
+        self.users[email] = {"name": name.strip(), "email": email, "role": role, "licensed": bool(licensed),
                              "salt": salt.hex(), "hash": _hash_password(password, salt), "created": time.time()}
         _write(USERS_FILE, self.users)
         return self.public(self.users[email])
@@ -105,9 +154,9 @@ class Auth:
         self.failures.pop(email, None)
         return u
 
-    @staticmethod
-    def public(u: dict) -> dict:
-        return {"name": u["name"], "email": u["email"], "role": u.get("role", "user")}
+    @classmethod
+    def public(cls, u: dict) -> dict:
+        return {"name": u["name"], "email": u["email"], "role": u.get("role", "user"), "licensed": cls.licensed(u)}
 
     def list_users(self) -> list[dict]:
         return [self.public(u) for u in sorted(self.users.values(), key=lambda x: x.get("created", 0))]
@@ -128,7 +177,7 @@ class Auth:
         if not s or s["expires"] < time.time():
             return None
         u = self.users.get(s["email"])
-        return self.public(u) if u else None
+        return self.public(u) if u and self.licensed(u) else None
 
     def end_session(self, token: str | None) -> None:
         if token and self.sessions.pop(_token_key(token), None):

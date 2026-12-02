@@ -14,6 +14,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import uvicorn
 import uuid
@@ -21,13 +22,14 @@ import uuid
 from datetime import datetime
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import boards
 import repository
 import scheduler
-from auth import COOKIE, Auth
+from spaces import Spaces
+from auth import COOKIE, NO_LICENSE_MSG, Auth, LicenseError
 from checks import _result, build_curl, run_check
 from runner import run_javascript, run_postgres, run_python
 from variables import env_value, extract_from_http, mask, render, split_name, template_names
@@ -164,8 +166,15 @@ def is_javascript(node: dict | None) -> bool:
         "javascript", "node.js", "nodejs", "node", "js")
 
 
+def is_store(node: dict | None) -> bool:
+    """Repositório de arquivos ou Armazenamento (mesmo painel de arquivos)."""
+    return ndata(node).get("kind") in ("repository", "storage")
+
+
 def is_repository(node: dict | None) -> bool:
-    return ndata(node).get("kind") == "repository"
+    """Executável no fluxo: Repositório sempre; Armazenamento quando tem caminho informado."""
+    d = ndata(node)
+    return d.get("kind") == "repository" or (d.get("kind") == "storage" and bool((d.get("folder") or "").strip()))
 
 
 def is_runnable(node: dict | None) -> bool:
@@ -559,15 +568,48 @@ async def run_node(node: dict, ctx: Ctx) -> dict:
     return result
 
 
+STORE_SECRET_FIELDS = ("folder", "sas", "accessKey", "secretKey", "region", "endpoint")
+
+
+async def resolved_store(node: dict, ctx: Ctx | None = None) -> dict:
+    """Cópia do nó com {{variáveis}} trocadas no caminho e nas credenciais (ex.: {{env.AZURE_SAS}})."""
+    ctx = ctx or Ctx.from_state()
+    d = ndata(node)
+    cfg = {k: d.get(k) or "" for k in STORE_SECRET_FIELDS}
+    values, _, _ = await resolve_values(cfg, node["id"], ctx, skip_self=True)
+    return {**node, "data": {**d, **render(cfg, values)}}
+
+
 async def run_repository(node: dict, ctx: Ctx) -> dict:
-    """Repositório de arquivos: pega os arquivos informados pelos nós anteriores e guarda na pasta."""
-    ups = []
-    for up_id in ctx.upstream(node["id"])[1:]:                 # mais próximo → mais distante
-        cur = cached_vars(up_id, fresh_only=False)
+    """Repositório / Armazenamento: pega os arquivos informados pelo nó escolhido e guarda no caminho."""
+    d = ndata(node)
+    src = repository.source_mode(d)
+    ups, origin_label = [], None
+    if src == "auto":
+        chain = ctx.upstream(node["id"])[1:]                    # mais próximo → mais distante
+        for up_id in chain:
+            cur = cached_vars(up_id, fresh_only=False)
+            if cur:
+                ups.append((node_label(ctx.nodes.get(up_id)), cur))
+        if not ups:                                            # ninguém executou ainda (ex.: "Executar agora" só neste nó)
+            first = next((i for i in chain if is_runnable(ctx.nodes.get(i)) and not is_store(ctx.nodes.get(i))), None)
+            if first and (cur := await refresh_node(first, ctx)):
+                ups.append((node_label(ctx.nodes.get(first)), cur))
+    elif src != "none":
+        chosen = ctx.nodes.get(src) or state.node_map.get(src)
+        origin_label = node_label(chosen) if chosen else None
+        if not chosen:
+            return _result("error", "SEM ORIGEM", detail="O nó escolhido em 'Arquivos de' não existe mais. Escolha outro no painel.")
+        if src not in ctx.nodes:
+            ctx.nodes[src] = chosen
+        cur = cached_vars(src, fresh_only=False)
+        if not cur and is_runnable(chosen):                    # ainda não executou: executa agora para pegar o arquivo
+            cur = await refresh_node(src, ctx)
         if cur:
-            ups.append((node_label(ctx.nodes.get(up_id)), cur))
+            ups.append((origin_label, cur))
     try:
-        r = await asyncio.to_thread(repository.run, node, ups)
+        node = await resolved_store(node, ctx)
+        r = await asyncio.to_thread(repository.run, node, ups, origin_label)
     except Exception as exc:  # noqa: BLE001
         return _result("error", "REPO ERRO", detail=f"{type(exc).__name__}: {exc}")
     res = _result(r["status"], r["label"], latency=r.get("elapsed"), detail=r["detail"])
@@ -879,6 +921,8 @@ async def auth_login(payload: dict):
     if not u:
         await asyncio.sleep(0.6)
         return JSONResponse({"error": "E-mail ou senha incorretos."}, status_code=401)
+    if not auth.licensed(u):
+        return JSONResponse({"error": NO_LICENSE_MSG, "noLicense": True}, status_code=403)
     resp = JSONResponse({"ok": True, "user": auth.public(u)})
     set_session_cookie(resp, u["email"], bool(payload.get("remember")))
     return resp
@@ -943,6 +987,50 @@ async def auth_users(request: Request):
     return _require_admin(request) or auth.list_users()
 
 
+@app.get("/api/auth/licenses")
+async def auth_licenses(request: Request):
+    """Licenças: total, em uso e disponíveis (ex.: 8/10)."""
+    return _require_admin(request) or auth.licenses()
+
+
+@app.put("/api/auth/licenses")
+async def auth_set_licenses(request: Request, payload: dict):
+    if denied := _require_admin(request):
+        return denied
+    try:
+        return auth.set_license_total(int(payload.get("total")))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "Informe um número."}, status_code=400)
+    except LicenseError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.post("/api/auth/users/{email}/license")
+async def auth_user_license(request: Request, email: str, payload: dict):
+    """Dá ou tira a licença de um usuário. Sem licença ele não consegue entrar."""
+    if denied := _require_admin(request):
+        return denied
+    email = email.lower()
+    if email not in auth.users:
+        return JSONResponse({"error": "Usuário não encontrado."}, status_code=404)
+    on = bool(payload.get("licensed"))
+    if not on and email == request.state.user["email"]:
+        return JSONResponse({"error": "Você não pode tirar a sua própria licença."}, status_code=400)
+    try:
+        lic = auth.set_licensed(email, on)
+    except LicenseError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if not on:                                   # quem estava com o quadro aberto é desconectado
+        for ws, info in list(state.client_info.items()):
+            if info["user"]["email"] == email:
+                try:
+                    await ws.send_json({"type": "logout", "error": NO_LICENSE_MSG})
+                    await ws.close(code=4403)
+                except Exception:  # noqa: BLE001
+                    pass
+    return lic
+
+
 @app.post("/api/auth/users")
 async def auth_add_user(request: Request, payload: dict):
     denied = _require_admin(request)
@@ -953,8 +1041,9 @@ async def auth_add_user(request: Request, payload: dict):
     if err:
         return JSONResponse({"error": err}, status_code=400)
     try:
-        return auth.create_user(name, email, pw, role="admin" if payload.get("admin") else "user")
-    except ValueError as exc:
+        return auth.create_user(name, email, pw, role="admin" if payload.get("admin") else "user",
+                                licensed=payload.get("licensed", True) is not False)
+    except (ValueError, LicenseError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
 
@@ -1188,6 +1277,7 @@ async def delete_board(request: Request, bid: str):
     state.boards.pop(bid, None)
     boards.save_index(state.index)
     boards.delete_files(bid)
+    spaces.forget_board(bid)
     state.reindex()
     await state.broadcast({"type": "access", "bid": bid, "email": "*", "access": None}, bid=bid)
     return {"ok": True}
@@ -1202,6 +1292,61 @@ async def leave_board(request: Request, bid: str):
         boards.save_index(state.index)
         await broadcast_presence(bid)
     return {"ok": True}
+
+
+# --------------------------------------------------------------------------- #
+# Espaços (como no Miro): cada pessoa organiza os quadros em espaços e grupos
+# --------------------------------------------------------------------------- #
+spaces = Spaces()
+
+
+def _visible_boards(me: dict) -> set[str]:
+    return {bid for bid in state.index if access_of(bid, me)}
+
+
+@app.get("/api/spaces")
+async def list_spaces(request: Request):
+    me = request.state.user
+    return spaces.view(me["email"], _visible_boards(me))
+
+
+@app.post("/api/spaces")
+async def create_space(request: Request, payload: dict):
+    """payload: {kind: 'space' | 'group', name, group?}"""
+    me = request.state.user
+    item = spaces.create(me["email"], "group" if payload.get("kind") == "group" else "space", payload.get("name") or "", payload.get("group"))
+    return {"item": item, **spaces.view(me["email"], _visible_boards(me))}
+
+
+@app.patch("/api/spaces/{item_id}")
+async def update_space(request: Request, item_id: str, payload: dict):
+    me = request.state.user
+    try:
+        spaces.update(me["email"], item_id, payload)
+    except KeyError:
+        return JSONResponse({"error": "Espaço não encontrado."}, status_code=404)
+    return spaces.view(me["email"], _visible_boards(me))
+
+
+@app.delete("/api/spaces/{item_id}")
+async def delete_space(request: Request, item_id: str):
+    me = request.state.user
+    spaces.delete(me["email"], item_id)
+    return spaces.view(me["email"], _visible_boards(me))
+
+
+@app.post("/api/spaces/board")
+async def space_board(request: Request, payload: dict):
+    """Coloca um quadro num espaço (ou tira, com space = null)."""
+    me = request.state.user
+    bid = payload.get("board") or ""
+    if not access_of(bid, me):
+        return JSONResponse({"error": "Quadro não encontrado."}, status_code=404)
+    try:
+        spaces.put_board(me["email"], payload.get("space"), bid)
+    except KeyError:
+        return JSONResponse({"error": "Espaço não encontrado."}, status_code=404)
+    return spaces.view(me["email"], _visible_boards(me))
 
 
 @app.get("/api/users/directory")
@@ -1357,15 +1502,28 @@ async def put_diagram(request: Request, bid: str, diagram: dict):
 # --------------------------------------------------------------------------- #
 def _repo_node(request: Request, nid: str, need: str = "view"):
     node = state.node_map.get(nid)
-    if not node or not is_repository(node):
+    if not node or not is_store(node):
         return None, JSONResponse({"error": "Repositório não encontrado (aguarde 1 segundo para o quadro salvar)."}, status_code=404)
     return node, denied(access_of(state.node_board.get(nid), request.state.user), need)
+
+
+def _repo_error(exc: Exception) -> JSONResponse:
+    if isinstance(exc, repository.RepoError):
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
 
 
 @app.get("/api/repo/{nid}/files")
 async def repo_files(request: Request, nid: str):
     node, err = _repo_node(request, nid)
-    return err or await asyncio.to_thread(repository.list_files, node)
+    if err:
+        return err
+    if ndata(node).get("kind") == "storage" and not (ndata(node).get("folder") or "").strip():
+        return {"folder": "", "kind": "local", "exists": False, "files": [], "total": 0, "size": 0, "noPath": True}
+    try:
+        return await asyncio.to_thread(repository.list_files, await resolved_store(node))
+    except Exception as exc:  # noqa: BLE001
+        return _repo_error(exc)
 
 
 @app.get("/api/repo/{nid}/download")
@@ -1373,10 +1531,14 @@ async def repo_download(request: Request, nid: str, name: str):
     node, err = _repo_node(request, nid)
     if err:
         return err
-    path = repository.safe_path(node, name)
-    if not path:
-        return JSONResponse({"error": "Arquivo não encontrado."}, status_code=404)
-    return FileResponse(path, filename=path.name)
+    try:
+        fname, content = await asyncio.to_thread(repository.download, await resolved_store(node), name)
+    except Exception as exc:  # noqa: BLE001
+        return _repo_error(exc)
+    if isinstance(content, Path):
+        return FileResponse(content, filename=fname)
+    return Response(content, media_type="application/octet-stream",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"})
 
 
 @app.delete("/api/repo/{nid}/files")
@@ -1384,11 +1546,12 @@ async def repo_delete(request: Request, nid: str, name: str):
     node, err = _repo_node(request, nid, "edit")
     if err:
         return err
-    path = repository.safe_path(node, name)
-    if not path:
-        return JSONResponse({"error": "Arquivo não encontrado."}, status_code=404)
-    path.unlink()
-    return await asyncio.to_thread(repository.list_files, node)
+    try:
+        node = await resolved_store(node)
+        await asyncio.to_thread(repository.delete_file, node, name)
+        return await asyncio.to_thread(repository.list_files, node)
+    except Exception as exc:  # noqa: BLE001
+        return _repo_error(exc)
 
 
 @app.post("/api/repo/{nid}/open")
@@ -1398,9 +1561,9 @@ async def repo_open(request: Request, nid: str):
     if err:
         return err
     try:
-        return {"ok": True, "folder": await asyncio.to_thread(repository.open_folder, node)}
+        return {"ok": True, "folder": await asyncio.to_thread(repository.open_folder, await resolved_store(node))}
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"error": f"Não consegui abrir a pasta: {exc}"}, status_code=500)
+        return _repo_error(exc)
 
 
 @app.post("/api/check")

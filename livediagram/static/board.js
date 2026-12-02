@@ -13,7 +13,7 @@ const uid = (p) => `${p}-${Date.now().toString(36)}-${Math.random().toString(36)
 export const STICKY_COLORS = ['#fef08a', '#fed7aa', '#fbcfe8', '#e9d5ff', '#bfdbfe', '#a5f3fc', '#bbf7d0', '#e5e7eb', '#ffffff'];
 export const INK_COLORS = ['#0f172a', '#475569', '#ef4444', '#f97316', '#eab308', '#22c55e', '#3b82f6', '#8b5cf6', '#ec4899'];
 const FILL_COLORS = ['#ffffff', '#f1f5f9', '#fef9c3', '#ffedd5', '#fce7f3', '#ede9fe', '#dbeafe', '#dcfce7', 'transparent'];
-const FRAME_COLORS = ['#ffffff', '#f8fafc', '#fefce8', '#fff7ed', '#fdf2f8', '#f5f3ff', '#eff6ff', '#f0fdf4'];
+const FRAME_COLORS = ['#ffffff', '#f1f5f9', '#fef3c7', '#ffedd5', '#fce7f3', '#ede9fe', '#dbeafe', '#dcfce7', '#e2e8f0', '#fee2e2'];
 const FONT_SIZES = [10, 12, 14, 16, 20, 24, 32, 40, 56, 72];
 
 // ---------------------------------------------------------------------------
